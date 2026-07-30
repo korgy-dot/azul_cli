@@ -13,6 +13,13 @@ export interface AzulConfig {
   /** WebSocket server port */
   port: number;
 
+  /**
+   * Address the daemon binds to. Loopback by default: the Studio connection is
+   * unauthenticated, so anyone who can reach this port can drive the daemon.
+   * Only widen this (e.g. "0.0.0.0") on a network you trust.
+   */
+  host: string;
+
   /** Enable debug mode */
   debugMode: boolean;
 
@@ -38,10 +45,23 @@ export interface AzulConfig {
 
   /** Check for Daemon updates? (Uses NPM API) */
   checkForUpdates: boolean;
+
+  /**
+   * Generate AZUL.md and CLAUDE.md in the project root on sync, so coding
+   * agents know how the project is laid out and how to drive Azul.
+   */
+  generateAgentDocs: boolean;
+
+  /**
+   * Where the generated agent docs are written. Relative paths resolve against
+   * the working directory, so the default puts them in the project root.
+   */
+  projectRoot: string;
 }
 
 export const defaultConfig: Readonly<AzulConfig> = {
   port: 8080,
+  host: "127.0.0.1",
   debugMode: false,
   syncDir: "./sync",
   sourcemapPath: "./sourcemap.json",
@@ -50,6 +70,8 @@ export const defaultConfig: Readonly<AzulConfig> = {
   deleteOrphansOnConnect: true,
   suffixModuleScripts: false,
   checkForUpdates: true,
+  generateAgentDocs: true,
+  projectRoot: ".",
 };
 
 export const config: AzulConfig = { ...defaultConfig };
@@ -148,6 +170,10 @@ function sanitizeConfig(input: Record<string, unknown>): Partial<AzulConfig> {
     sanitized.port = input.port;
   }
 
+  if (isNonEmptyString(input.host)) {
+    sanitized.host = input.host.trim();
+  }
+
   if (typeof input.debugMode === "boolean") {
     sanitized.debugMode = input.debugMode;
   }
@@ -178,6 +204,14 @@ function sanitizeConfig(input: Record<string, unknown>): Partial<AzulConfig> {
 
   if (typeof input.checkForUpdates === "boolean") {
     sanitized.checkForUpdates = input.checkForUpdates;
+  }
+
+  if (typeof input.generateAgentDocs === "boolean") {
+    sanitized.generateAgentDocs = input.generateAgentDocs;
+  }
+
+  if (isNonEmptyString(input.projectRoot)) {
+    sanitized.projectRoot = input.projectRoot;
   }
 
   return sanitized;

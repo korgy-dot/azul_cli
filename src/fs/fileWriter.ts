@@ -61,6 +61,12 @@ export class FileWriter {
     for (const node of nodes) {
       if (!this.isScriptNode(node) || node.source === undefined) continue;
       const filePath = this.getFilePathWithCollisionMap(node, batchPathToGuid);
+      if (!this.isInsideBaseDir(filePath)) {
+        log.error(
+          `Refusing to write outside the sync directory: ${filePath} (instance "${node.path.join("/")}")`,
+        );
+        continue;
+      }
       const dirPath = path.dirname(filePath);
       writes.push({ node, filePath, dirPath });
       dirsToCreate.add(dirPath);
@@ -108,6 +114,14 @@ export class FileWriter {
 
     const existingMapping = this.fileMappings.get(node.guid);
     const filePath = this.getFilePath(node);
+
+    if (!this.isInsideBaseDir(filePath)) {
+      log.error(
+        `Refusing to write outside the sync directory: ${filePath} (instance "${node.path.join("/")}")`,
+      );
+      return null;
+    }
+
     const dirPath = path.dirname(filePath);
     const previousPath = existingMapping?.filePath;
     const pathChanged = previousPath && previousPath !== filePath;
@@ -120,7 +134,12 @@ export class FileWriter {
       fs.writeFileSync(filePath, node.source, "utf-8");
 
       // If the target path changed for this guid, remove the old file to avoid stale copies
-      if (pathChanged && previousPath && fs.existsSync(previousPath)) {
+      if (
+        pathChanged &&
+        previousPath &&
+        this.isInsideBaseDir(previousPath) &&
+        fs.existsSync(previousPath)
+      ) {
         fs.unlinkSync(previousPath);
         this.pathToGuid.delete(path.resolve(previousPath));
         this.cleanupParentsIfEmpty(path.dirname(previousPath));
@@ -279,11 +298,38 @@ export class FileWriter {
   }
 
   /**
-   * Sanitize a name for use in filesystem
+   * Sanitize a name for use in filesystem.
+   *
+   * Instance names come from Studio and are fully attacker-controlled when a
+   * place or model is untrusted, so a name must never be able to introduce a
+   * new path segment ("a/b") or walk upwards ("..").
    */
   private sanitizeName(name: string): string {
-    // Replace invalid filesystem characters
-    return name.replace(/[<>:"|?*]/g, "_");
+    const cleaned = name
+      // Invalid filename characters, path separators, and control characters
+      .replace(/[<>:"|?*/\\]/g, "_")
+      .replace(/[\u0000-\u001f\u007f]/g, "_")
+      // Trailing dots and spaces are stripped by Windows, which would turn
+      // "Foo." into "Foo" after the containment check had already passed
+      .replace(/[. ]+$/, "");
+
+    // "." and ".." are traversal, not names
+    if (cleaned === "" || cleaned === "." || cleaned === "..") {
+      return "_";
+    }
+
+    return cleaned;
+  }
+
+  /**
+   * Whether a path stays inside the sync directory.
+   * Defense in depth behind sanitizeName: nothing is written or deleted outside baseDir.
+   */
+  private isInsideBaseDir(targetPath: string): boolean {
+    const relative = path.relative(this.baseDir, path.resolve(targetPath));
+    return (
+      relative !== "" && !relative.startsWith("..") && !path.isAbsolute(relative)
+    );
   }
 
   /**
@@ -311,6 +357,11 @@ export class FileWriter {
    */
   private deleteFilePathInternal(filePath: string): boolean {
     const normalized = path.resolve(filePath);
+
+    if (!this.isInsideBaseDir(normalized)) {
+      log.error(`Refusing to delete outside the sync directory: ${normalized}`);
+      return false;
+    }
 
     if (fs.existsSync(normalized)) {
       fs.unlinkSync(normalized);
@@ -411,13 +462,9 @@ export class FileWriter {
    */
   private cleanupParentsIfEmpty(startDir: string): void {
     let current = path.resolve(startDir);
-    const root = this.baseDir;
 
-    while (current.startsWith(root)) {
-      if (current === root) {
-        break;
-      }
-
+    // isInsideBaseDir is false for baseDir itself, which also terminates the walk
+    while (this.isInsideBaseDir(current)) {
       const entries = fs.existsSync(current)
         ? fs.readdirSync(current, { withFileTypes: true })
         : [];

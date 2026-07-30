@@ -45,7 +45,8 @@ export type StudioPayloadMessage =
   | PingMessage
   | ClientDisconnect
   | PushConfigMessage
-  | HandshakeMessageStudio;
+  | HandshakeMessageStudio
+  | RunScriptResultMessage;
 
 export interface BatchMessage {
   type: "batch";
@@ -103,6 +104,55 @@ export interface HandshakeMessageStudio {
 }
 
 /**
+ * A single captured output line emitted while an exec script ran in Studio
+ */
+export interface ExecLogEntry {
+  level: "print" | "info" | "warn" | "error";
+  message: string;
+}
+
+/**
+ * A Roblox value encoded structurally by the plugin.
+ *
+ * Datatypes keep their fields under a `__type` tag rather than being
+ * stringified, so `Vector3.new(1, 2, 3)` arrives as
+ * `{ __type: "Vector3", x: 1, y: 2, z: 3 }` and an Instance arrives as
+ * `{ __type: "Instance", path, class }`. Plain strings, numbers, booleans,
+ * arrays, and string-keyed tables pass through as themselves.
+ */
+export type EncodedValue =
+  | string
+  | number
+  | boolean
+  | null
+  | EncodedValue[]
+  | { __type?: string; [key: string]: unknown };
+
+/**
+ * Result of running a script in Studio via `azul exec`
+ */
+export interface ExecResult {
+  id: string;
+  success: boolean;
+  /**
+   * Values returned by the script. Absent when the script returned nothing, or
+   * when its return value exceeded the plugin's encoding budget (in which case
+   * a warning is present in `logs` and `success` is still true).
+   */
+  results?: EncodedValue[];
+  /** Error message + traceback when success is false */
+  error?: string;
+  logs: ExecLogEntry[];
+  /** Execution time in seconds */
+  duration: number;
+}
+
+export interface RunScriptResultMessage {
+  type: "runScriptResult";
+  data: ExecResult;
+}
+
+/**
  * Messages from Daemon → Studio
  */
 export type DaemonMessage =
@@ -114,7 +164,22 @@ export type DaemonMessage =
   | BuildSnapshotMessage
   | RequestPushConfigMessage
   | PushSnapshotMessage
-  | HandshakeAckMessage;
+  | HandshakeAckMessage
+  | RunScriptMessage;
+
+export interface RunScriptMessage {
+  type: "runScript";
+  /** Correlation id echoed back in runScriptResult */
+  id: string;
+  /** Luau source to run in Studio (edit mode, plugin security context) */
+  source: string;
+  /** Chunk name used in error messages/tracebacks */
+  chunkName?: string;
+  /** JSON value passed to the script as its vararg: `local args = ...` */
+  args?: unknown;
+  /** ChangeHistory waypoint name recorded after the run (default "azul exec") */
+  waypoint?: string;
+}
 
 export interface PatchScriptMessage {
   type: "patchScript";

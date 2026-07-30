@@ -3,3 +3,6 @@
 !README.md
 !LICENSE
 !package.json
+
+# Plugin source, so `azul plugin install` can build it without a repo checkout
+!plugin/sync/**

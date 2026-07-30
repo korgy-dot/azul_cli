@@ -1,4 +1,5 @@
 import { WebSocketServer, WebSocket } from "ws";
+import { config } from "../config.js";
 import { log } from "../util/log.js";
 import type { StudioMessage, DaemonMessage } from "./messages.js";
 import type { SnapshotRequestOptions } from "./messages.js";
@@ -30,9 +31,11 @@ export class IPCServer {
         maxPayload: 256 * 1024 * 1024, // 256 MB
       });
     } else {
-      // Create standalone WebSocket server
+      // Create standalone WebSocket server.
+      // Bound to config.host (loopback by default) since the connection is unauthenticated.
       this.wss = new WebSocketServer({
-        port: port || 8080,
+        port: port ?? 8080,
+        host: config.host,
         // perMessageDeflate: false, // avoid RSV2/RSV3 bits from compression
         maxPayload: 256 * 1024 * 1024, // 256 MB
       });

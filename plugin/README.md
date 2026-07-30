@@ -2,7 +2,31 @@
 
 ## Installation
 
-### Method 1: Automatic via Roblox Marketplace (Recommended)
+### Method 0: One command via Azul (Recommended)
+
+If you have the `azul` CLI, build the plugin from source and drop it straight
+into your local Studio plugins folder:
+
+```ps1
+azul plugin install
+```
+
+Then restart Roblox Studio. That's it — no Rojo, no Marketplace, no manual
+"Save as Local Plugin".
+
+The plugin source ships with the npm package, so this works on a fresh install
+as well as from a repo checkout. It writes `AzulCompanionPlugin.rbxmx` into:
+
+| Platform | Location |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\Roblox\Plugins` |
+| macOS | `~/Documents/Roblox/Plugins` |
+
+To produce the model file without installing it — for CI, inspection, or to
+place it yourself — use `azul plugin build`, optionally with `-o <file>`. On
+Linux (where Studio isn't native) `install` needs an explicit `--plugin-dir`.
+
+### Method 1: Automatic via Roblox Marketplace
 
 1. Install the plugin automatically using the Roblox Plugin Marketplace: https://create.roblox.com/store/asset/79510309341601/Azul-Companion-Plugin
 
@@ -16,9 +40,10 @@
 4. Restart Roblox Studio
 5. The Azul icon should now appear in the toolbar
 
-### Method 3: Build via Azul (for contributors)
+### Method 3: Build into a live Studio session (for contributors)
 
-You can use Azul to build the plugin directly from source code:
+When you're iterating on the plugin and already have it installed, you can push
+source changes into the open Studio session instead of reinstalling:
 
 ```ps1
 # Move into the plugin directory
@@ -30,8 +55,7 @@ azul build --from-sourcemap .\sourcemap.json
 
 > [!NOTE]
 > You must have **the plugin itself already installed** in Studio for this option to work.
->
-> This is planned to change soon by allowing Azul to generate Model files (`rbxmx`) directly.
+> To install it from scratch, use `azul plugin install` ([Method 0](#method-0-one-command-via-azul-recommended)).
 
 Please note that the dependencies already come bundled with the Plugin (`sync/ReplicatedFirst/AzulCompanionPlugin/Packages`). If you wish to modify them, you'll need to manually install the dependencies in your local plugin folder and push the changes back:
 

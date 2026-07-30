@@ -1,6 +1,6 @@
 local Enums = require("./Enums")
 
-configTable = {
+local configTable = {
 	WS_URL = "ws://localhost:8080",
 
 	--// Auto-Reconnect Settings

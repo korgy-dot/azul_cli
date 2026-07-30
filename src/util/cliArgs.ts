@@ -11,6 +11,7 @@ export interface ParsedCliArgs {
   noWarn: boolean;
   syncDir?: string;
   port?: number;
+  host?: string;
 
   //   Build/Push options
   rojo: boolean;
@@ -25,6 +26,19 @@ export interface ParsedCliArgs {
   //   Pack options
   output?: string;
   scriptsOnly: boolean;
+
+  //   Exec options
+  scriptFile?: string;
+  code?: string;
+  execArgs?: string;
+  timeout?: number;
+  json: boolean;
+  waypoint?: string;
+  standalone: boolean;
+
+  //   Plugin options
+  subcommand?: string;
+  pluginDir?: string;
 
   //   Config options
   configPath: boolean;
@@ -45,6 +59,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       "no-warn": { type: "boolean" },
       "sync-dir": { type: "string" },
       port: { type: "string" },
+      host: { type: "string" },
 
       // Build/Push options
       rojo: { type: "boolean" },
@@ -58,6 +73,17 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       // Pack options
       output: { type: "string", short: "o" },
       "scripts-only": { type: "boolean" },
+
+      // Exec options
+      code: { type: "string", short: "e" },
+      args: { type: "string" },
+      timeout: { type: "string" },
+      json: { type: "boolean" },
+      waypoint: { type: "string" },
+      standalone: { type: "boolean" },
+
+      // Plugin options
+      "plugin-dir": { type: "string" },
 
       // Config options
       path: { type: "boolean" },
@@ -76,6 +102,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     configPath: getBooleanOption(values, "path"),
     syncDir: getStringOption(values, "sync-dir"),
     port: getNumberOptionInRange(values, "port", 1, 65535),
+    host: getStringOption(values, "host"),
     rojo: getBooleanOption(values, "rojo"),
     rojoProject: getStringOption(values, "rojo-project"),
     fromSourcemap: getStringOptionWithImplicitDefault(
@@ -94,6 +121,15 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     destructive: getBooleanOption(values, "destructive"),
     output: getStringOption(values, "output"),
     scriptsOnly: getBooleanOption(values, "scripts-only"),
+    scriptFile: positionals[1],
+    code: getStringOption(values, "code"),
+    execArgs: getStringOption(values, "args"),
+    timeout: getNumberOptionInRange(values, "timeout", 0.001, 600),
+    json: getBooleanOption(values, "json"),
+    waypoint: getStringOption(values, "waypoint"),
+    standalone: getBooleanOption(values, "standalone"),
+    subcommand: positionals[1],
+    pluginDir: getStringOption(values, "plugin-dir"),
   };
 }
 

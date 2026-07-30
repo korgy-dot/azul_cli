@@ -6,10 +6,17 @@ import { IPCServer } from "./ipc/server.js";
 import { TreeManager, TreeNode } from "./fs/treeManager.js";
 import { FileWriter } from "./fs/fileWriter.js";
 import { FileWatcher } from "./fs/watcher.js";
+import { writeAgentDocs } from "./fs/agentDocs.js";
+import { writeDaemonRecord, removeDaemonRecord } from "./daemonRegistry.js";
 import { SourcemapGenerator } from "./sourcemap/generator.js";
 import { log } from "./util/log.js";
 import { config, initializeConfig } from "./config.js";
-import type { StudioMessage } from "./ipc/messages.js";
+import { generateGUID } from "./util/id.js";
+import type { ExecResult, StudioMessage } from "./ipc/messages.js";
+
+const EXEC_DEFAULT_TIMEOUT_MS = 30_000;
+const EXEC_MAX_TIMEOUT_MS = 600_000;
+const EXEC_MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB
 
 /**
  * Main orchestrator for the Azul daemon
@@ -24,6 +31,12 @@ export class SyncDaemon {
   private batchDepth = 0; // Tracks nested batch processing
   private batchNeedsSourcemapRegen = false; // Defer regen until batch ends
   private stopPromise: Promise<void> | null = null;
+  private pendingExecs = new Map<
+    string,
+    { resolve: (result: ExecResult) => void; timer: NodeJS.Timeout }
+  >();
+  /** Set once the registry record is written, so shutdown removes the right one */
+  private registeredProjectRoot: string | null = null;
 
   constructor() {
     this.tree = new TreeManager();
@@ -31,10 +44,9 @@ export class SyncDaemon {
     this.fileWatcher = new FileWatcher();
     this.sourcemapGenerator = new SourcemapGenerator();
 
-    // HTTP server is used for WebSocket upgrade handling.
-    this.httpServer = http.createServer((_, res) => {
-      res.writeHead(404);
-      res.end("Not found");
+    // HTTP server handles WebSocket upgrades plus the local CLI endpoints (/status, /exec).
+    this.httpServer = http.createServer((req, res) => {
+      void this.handleHttpRequest(req, res);
     });
 
     this.ipc = new IPCServer(config.port, this.httpServer, {
@@ -42,7 +54,25 @@ export class SyncDaemon {
     });
 
     this.setupHandlers();
-    this.httpServer.listen(config.port);
+
+    // Publish the port we actually bound, so `azul exec` and friends can find
+    // this daemon even when it was started with a non-default --port.
+    this.httpServer.on("listening", () => {
+      const address = this.httpServer.address();
+      const boundPort =
+        typeof address === "object" && address ? address.port : config.port;
+
+      this.registeredProjectRoot = path.resolve(config.projectRoot);
+      writeDaemonRecord({
+        port: boundPort,
+        host: config.host,
+        pid: process.pid,
+        projectRoot: this.registeredProjectRoot,
+        startedAt: new Date().toISOString(),
+      });
+    });
+
+    this.httpServer.listen(config.port, config.host);
   }
 
   /**
@@ -104,6 +134,10 @@ export class SyncDaemon {
         this.ipc.send({ type: "pong" });
         break;
 
+      case "runScriptResult":
+        this.handleRunScriptResult(message.data);
+        break;
+
       case "clientDisconnect":
         log.info("Studio requested daemon shutdown");
         void (async () => {
@@ -115,6 +149,187 @@ export class SyncDaemon {
       default:
         log.warn("Unknown message type:", (message as any).type);
     }
+  }
+
+  /**
+   * Resolve a pending `azul exec` HTTP request with the result from Studio
+   */
+  private handleRunScriptResult(result: ExecResult): void {
+    if (!result || typeof result.id !== "string") {
+      log.warn("Received runScriptResult without a valid id; ignoring");
+      return;
+    }
+
+    const pending = this.pendingExecs.get(result.id);
+    if (!pending) {
+      log.debug(`No pending exec for id ${result.id} (timed out?); ignoring`);
+      return;
+    }
+
+    this.pendingExecs.delete(result.id);
+    clearTimeout(pending.timer);
+    pending.resolve(result);
+  }
+
+  /**
+   * Handle local HTTP requests from the CLI (`azul exec`, status checks).
+   * WebSocket upgrades bypass this handler entirely.
+   */
+  private async handleHttpRequest(
+    req: http.IncomingMessage,
+    res: http.ServerResponse,
+  ): Promise<void> {
+    const respondJson = (status: number, body: unknown): void => {
+      res.writeHead(status, { "Content-Type": "application/json" });
+      res.end(JSON.stringify(body));
+    };
+
+    const url = (req.url ?? "").split("?")[0];
+
+    if (req.method === "GET" && url === "/status") {
+      respondJson(200, { connected: this.ipc.isConnected() });
+      return;
+    }
+
+    if (req.method === "POST" && url === "/exec") {
+      // Executing arbitrary code in Studio is loopback-only.
+      const remote = req.socket.remoteAddress ?? "";
+      const isLoopback =
+        remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
+      if (!isLoopback) {
+        respondJson(403, { error: "exec is only allowed from localhost" });
+        return;
+      }
+
+      let body: string;
+      try {
+        body = await this.readRequestBody(req, EXEC_MAX_BODY_BYTES);
+      } catch (error) {
+        respondJson(413, { error: `${error}` });
+        return;
+      }
+
+      let payload: {
+        source?: unknown;
+        chunkName?: unknown;
+        args?: unknown;
+        waypoint?: unknown;
+        timeoutMs?: unknown;
+      };
+      try {
+        payload = JSON.parse(body);
+      } catch {
+        respondJson(400, { error: "Request body must be valid JSON" });
+        return;
+      }
+
+      if (typeof payload.source !== "string" || payload.source.length === 0) {
+        respondJson(400, { error: "Missing 'source' string in request body" });
+        return;
+      }
+
+      if (!this.ipc.isConnected()) {
+        respondJson(503, { error: "Studio is not connected to the daemon" });
+        return;
+      }
+
+      const timeoutMs = Math.min(
+        typeof payload.timeoutMs === "number" && payload.timeoutMs > 0
+          ? payload.timeoutMs
+          : EXEC_DEFAULT_TIMEOUT_MS,
+        EXEC_MAX_TIMEOUT_MS,
+      );
+
+      const result = await this.runScriptInStudio(
+        {
+          source: payload.source,
+          chunkName:
+            typeof payload.chunkName === "string" ? payload.chunkName : undefined,
+          args: payload.args,
+          waypoint:
+            typeof payload.waypoint === "string" ? payload.waypoint : undefined,
+        },
+        timeoutMs,
+      );
+
+      if (!result) {
+        respondJson(504, {
+          error: `Timed out after ${timeoutMs}ms waiting for Studio to finish running the script`,
+        });
+        return;
+      }
+
+      respondJson(200, result);
+      return;
+    }
+
+    res.writeHead(404);
+    res.end("Not found");
+  }
+
+  /**
+   * Send a runScript message to Studio and wait for its correlated result.
+   * Resolves null on timeout or if Studio disconnects before responding.
+   */
+  private runScriptInStudio(
+    request: {
+      source: string;
+      chunkName?: string;
+      args?: unknown;
+      waypoint?: string;
+    },
+    timeoutMs: number,
+  ): Promise<ExecResult | null> {
+    return new Promise((resolve) => {
+      const id = generateGUID();
+
+      const timer = setTimeout(() => {
+        this.pendingExecs.delete(id);
+        resolve(null);
+      }, timeoutMs);
+
+      this.pendingExecs.set(id, {
+        resolve: (result) => resolve(result),
+        timer,
+      });
+
+      const sent = this.ipc.send({
+        type: "runScript",
+        id,
+        source: request.source,
+        chunkName: request.chunkName,
+        args: request.args,
+        waypoint: request.waypoint,
+      });
+
+      if (!sent) {
+        this.pendingExecs.delete(id);
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+  }
+
+  private readRequestBody(
+    req: http.IncomingMessage,
+    maxBytes: number,
+  ): Promise<string> {
+    return new Promise((resolve, reject) => {
+      const chunks: Buffer[] = [];
+      let total = 0;
+
+      req.on("data", (chunk: Buffer) => {
+        total += chunk.length;
+        if (total > maxBytes) {
+          reject(new Error(`Request body exceeds ${maxBytes} bytes`));
+          req.destroy();
+          return;
+        }
+        chunks.push(chunk);
+      });
+      req.on("end", () => resolve(Buffer.concat(chunks).toString("utf8")));
+      req.on("error", (error) => reject(error));
+    });
   }
 
   /**
@@ -140,9 +355,43 @@ export class SyncDaemon {
 
     // Log statistics
     const stats = this.tree.getStats();
+
+    this.refreshAgentDocs(stats.scriptNodes);
+
     log.success(
       `Sync complete: ${stats.scriptNodes} scripts, ${stats.totalNodes} total nodes`,
     );
+  }
+
+  /**
+   * Write AZUL.md / CLAUDE.md so coding agents in this project know the layout
+   * and the commands. Docs go in the project root (cwd), not the sync dir.
+   */
+  private refreshAgentDocs(scriptCount: number): void {
+    if (!config.generateAgentDocs) {
+      return;
+    }
+
+    const services = new Set<string>();
+    for (const node of this.tree.getAllNodes().values()) {
+      if (node.path.length === 1) {
+        services.add(node.path[0]);
+      }
+    }
+
+    const result = writeAgentDocs(path.resolve(config.projectRoot), {
+      services: [...services].sort(),
+      scriptCount,
+    });
+
+    const written = [
+      result.azulMdChanged ? "AZUL.md" : null,
+      result.claudeMdChanged ? "CLAUDE.md" : null,
+    ].filter(Boolean);
+
+    if (written.length > 0) {
+      log.info(`Updated agent docs: ${written.join(", ")}`);
+    }
   }
 
   /**
@@ -389,9 +638,9 @@ export class SyncDaemon {
   public start(): void {
     log.info("🚀 Azul daemon starting...");
     log.info(`Sync directory: ${config.syncDir}`);
-    log.info(`HTTP/WebSocket port: ${config.port}`);
+    log.info(`HTTP/WebSocket address: ${config.host}:${config.port}`);
     log.info("");
-    log.success(`Server listening on http://localhost:${config.port}`);
+    log.success(`Server listening on http://${config.host}:${config.port}`);
     log.info("Waiting for Studio connection...");
   }
 
@@ -405,6 +654,21 @@ export class SyncDaemon {
 
     this.stopPromise = (async () => {
       log.info("Stopping daemon...");
+      if (this.registeredProjectRoot) {
+        removeDaemonRecord(this.registeredProjectRoot);
+        this.registeredProjectRoot = null;
+      }
+      for (const [id, pending] of this.pendingExecs) {
+        clearTimeout(pending.timer);
+        pending.resolve({
+          id,
+          success: false,
+          error: "Daemon is shutting down",
+          logs: [],
+          duration: 0,
+        });
+      }
+      this.pendingExecs.clear();
       await this.fileWatcher.stop();
       this.ipc.send({ type: "daemonDisconnect" });
       await new Promise((resolve) => setTimeout(resolve, 50));

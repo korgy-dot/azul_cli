@@ -10,6 +10,7 @@ local SyncSession = {}
 SyncSession.__index = SyncSession
 
 -- Services
+local ChangeHistoryService = game:GetService("ChangeHistoryService")
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local ScriptEditorService = game:GetService("ScriptEditorService")
@@ -18,6 +19,7 @@ local ScriptEditorService = game:GetService("ScriptEditorService")
 local AzulService = require("./AzulService")
 local Enums = require("./Enums")
 local Logger = require("./Logger")
+local ScriptRunner = require("./ScriptRunner")
 local SettingsStore = require("./SettingsStore")
 local WebSocketClient = require("./WebSocketClient")
 
@@ -696,6 +698,49 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 			if not ok then warn("[Azul]: Error applying push snapshot", err) end
 
 			task.delay(0.5, function() self:stopSync() end)
+		elseif message.type == "runScript" then
+			implicitHandshake()
+
+			local execId = message.id
+			if type(execId) ~= "string" or type(message.source) ~= "string" then
+				warn("[Azul]: Ignoring malformed runScript message")
+				return
+			end
+
+			local chunkName = if type(message.chunkName) == "string" then message.chunkName else "azul-exec"
+			self:infoPrint(`Running script from daemon: {chunkName}`)
+
+			-- Run off the WebSocket handler: the chunk is allowed to yield, and
+			-- must not block inbound messages while it does.
+			task.spawn(function()
+				local waypointName = if type(message.waypoint) == "string" then message.waypoint else "azul exec"
+
+				-- Group everything the script does into a single Undo step.
+				local recordingOk, recording = pcall(
+					function() return ChangeHistoryService:TryBeginRecording(waypointName) end
+				)
+
+				local result = ScriptRunner.run(message.source, chunkName, message.args)
+
+				if recordingOk and recording then
+					-- Always commit: partial work stays visible and one Undo reverses it.
+					pcall(
+						function()
+							ChangeHistoryService:FinishRecording(recording, Enum.FinishRecordingOperation.Commit, nil)
+						end
+					)
+				end
+
+				result.id = execId
+
+				if result.success then
+					self:infoPrint(`Script finished in {string.format("%.0f", result.duration * 1000)}ms`)
+				else
+					warn(`[Azul]: Script failed: {tostring(result.error)}`)
+				end
+
+				sendMessage("runScriptResult", { data = result })
+			end)
 		elseif message.type == "requestPushConfig" then
 			sendDaemonConfig(true)
 		elseif message.type == "handshakeAck" then

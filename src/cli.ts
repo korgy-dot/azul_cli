@@ -8,6 +8,9 @@ import { log } from "./util/log.js";
 import { BuildCommand } from "./build.js";
 import { PushCommand } from "./push.js";
 import { PackCommand } from "./pack.js";
+import { ExecCommand } from "./exec.js";
+import { PluginCommand } from "./plugin.js";
+import { warnIfDaemonRunning } from "./daemonRegistry.js";
 import { parseCliArgs } from "./util/cliArgs.js";
 import { getCurrentVersion, getLatestVersion } from "./util/versionUtils.js";
 import { prompt } from "./util/prompt.js";
@@ -47,6 +50,9 @@ ${c.bold}Commands:${c.reset}
   ${c.bold}build${c.reset}                     One-time push from filesystem into Studio
   ${c.bold}push${c.reset}                      Selective push using mappings (place config or -s/-d)
   ${c.bold}pack${c.reset}                      Serialize Studio instance properties into sourcemap.json
+  ${c.bold}exec${c.reset}                      Run a Luau script inside Roblox Studio and print its output
+  ${c.bold}plugin install${c.reset}            Build the companion plugin and install it into Roblox Studio
+  ${c.bold}plugin build${c.reset}              Build the companion plugin to a .rbxmx without installing
   ${c.bold}config${c.reset}                    Open the Azul config file in your default editor
 
 ${c.bold}Global Options:${c.reset}
@@ -56,6 +62,9 @@ ${c.bold}Global Options:${c.reset}
   --no-warn                 Disable confirmation prompts for dangerous operations
   --sync-dir <path>         Directory to sync (default: current directory)
   --port <number>           Studio connection port
+  --host <address>          Address to bind (default: 127.0.0.1; the Studio
+                            connection is unauthenticated, so only widen this
+                            on a network you trust)
 
 ${c.bold}Build Options:${c.reset}
   --from-sourcemap <file>   Build from sourcemap
@@ -75,6 +84,22 @@ ${c.bold}Push Options:${c.reset}
 ${c.bold}Pack Options:${c.reset}
   -o, --output <file>       Sourcemap path to write (default: config.sourcemapPath)
   --scripts-only            Serialize only scripts and their descendants
+
+${c.bold}Exec Options:${c.reset}
+  ${c.dim}azul exec <file.luau> | azul exec -e "<code>"${c.reset}
+  -e, --code <code>         Inline Luau code to run instead of a file
+  --args <json>             JSON value passed to the script (read it with 'local args = ...')
+  --timeout <seconds>       Max seconds to wait for the script (default: 30)
+  --json                    Print the full result (logs, return values, error) as JSON
+  --waypoint <name>         ChangeHistory waypoint name for undo (default: "azul exec")
+  --port <number>           Daemon port to talk to (default: the running daemon)
+  --standalone              Don't require a daemon; listen and wait for Studio
+
+${c.bold}Plugin Options:${c.reset}
+  ${c.dim}azul plugin install | azul plugin build${c.reset}
+  --plugin-dir <dir>        Studio plugins folder (default: platform location)
+  -o, --output <file>       Write the .rbxmx here instead
+  -s, --source <dir>        Plugin source folder (default: the bundled one)
 
 ${c.bold}Config Options:${c.reset}
   --path                    Print config file path
@@ -110,7 +135,11 @@ const currentPath = process.cwd();
 if (
   (currentPath.includes(`\\${config.syncDir}`) ||
     currentPath.includes(`/${config.syncDir}`)) &&
-  !parsedArgs.noWarn
+  !parsedArgs.noWarn &&
+  // Neither exec nor plugin writes to the sync directory, and their callers are
+  // often non-interactive (agents, first-time setup) where a prompt would hang
+  parsedArgs.command !== "exec" &&
+  parsedArgs.command !== "plugin"
 ) {
   log.warn(
     `Looks like you're trying to run Azul from within a '${config.syncDir}' directory. Running Azul here will create a directory like "/${config.syncDir}/${config.syncDir}/", which may be unintended.`,
@@ -131,9 +160,24 @@ log.info(`Running azul from: ${currentPath}`);
 
 if (parsedArgs.syncDir) config.syncDir = resolve(parsedArgs.syncDir);
 if (parsedArgs.port) config.port = parsedArgs.port;
+if (parsedArgs.host) config.host = parsedArgs.host;
 if (parsedArgs.debug) config.debugMode = true;
 
+if (config.host !== "127.0.0.1" && config.host !== "localhost") {
+  log.warn(
+    `Daemon is bound to ${config.host}, not loopback. The Studio connection is unauthenticated: anyone who can reach port ${config.port} can read and write your project.`,
+  );
+}
+
 log.debug(`Debug mode is on!`);
+
+if (
+  parsedArgs.command === "build" ||
+  parsedArgs.command === "push" ||
+  parsedArgs.command === "pack"
+) {
+  warnIfDaemonRunning(parsedArgs.command);
+}
 
 if (parsedArgs.command === "build") {
   if (!parsedArgs.rojo && fs.existsSync("default.project.json")) {
@@ -339,6 +383,42 @@ if (parsedArgs.command === "push") {
   log.info("Push command completed.");
   log.info("Run 'azul' to resume live sync if needed.");
   process.exit(0);
+}
+
+if (parsedArgs.command === "plugin") {
+  const action = parsedArgs.subcommand ?? "install";
+
+  if (action !== "install" && action !== "build") {
+    log.error(
+      `Unknown plugin action "${action}". Use 'azul plugin install' or 'azul plugin build'.`,
+    );
+    process.exit(1);
+  }
+
+  const exitCode = await new PluginCommand({
+    source: parsedArgs.source,
+    output: parsedArgs.output,
+    pluginDir: parsedArgs.pluginDir,
+    buildOnly: action === "build",
+  }).run();
+
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "exec") {
+  const exitCode = await new ExecCommand({
+    scriptPath: parsedArgs.scriptFile,
+    code: parsedArgs.code,
+    argsJson: parsedArgs.execArgs,
+    timeoutSeconds: parsedArgs.timeout,
+    json: parsedArgs.json,
+    waypoint: parsedArgs.waypoint,
+    // For exec, --port names the daemon to dial rather than a port to bind
+    explicitPort: parsedArgs.port,
+    standalone: parsedArgs.standalone,
+  }).run();
+
+  process.exit(exitCode);
 }
 
 if (parsedArgs.command === "pack") {

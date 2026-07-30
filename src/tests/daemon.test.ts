@@ -16,6 +16,7 @@ test("fullSnapshot writes scripts, generates sourcemap, and removes orphans", as
   const prevSyncDir = config.syncDir;
   const prevSourcemapPath = config.sourcemapPath;
   const prevPort = config.port;
+  const prevProjectRoot = config.projectRoot;
   const prevDeleteOrphansOnConnect = config.deleteOrphansOnConnect;
   let daemon: SyncDaemon | undefined;
   try {
@@ -23,6 +24,8 @@ test("fullSnapshot writes scripts, generates sourcemap, and removes orphans", as
     config.syncDir = tmp;
     config.sourcemapPath = path.join(tmp, "sourcemap.json");
     config.port = 0;
+    // Keep generated agent docs inside the temp project, never the repo
+    config.projectRoot = tmp;
     config.deleteOrphansOnConnect = true;
 
     // Create an orphan file that should be removed on snapshot
@@ -76,13 +79,129 @@ test("fullSnapshot writes scripts, generates sourcemap, and removes orphans", as
 
     // Orphan file should have been removed
     assert.strictEqual(fs.existsSync(orphanPath), false, "orphan file removed");
+
+    // Syncing a session should leave agent docs describing the project
+    const azulDoc = path.join(tmp, "AZUL.md");
+    const claudeDoc = path.join(tmp, "CLAUDE.md");
+    assert.ok(fs.existsSync(azulDoc), "AZUL.md generated on sync");
+    assert.ok(fs.existsSync(claudeDoc), "CLAUDE.md generated on sync");
+
+    const azulContents = fs.readFileSync(azulDoc, "utf8");
+    assert.match(azulContents, /azul exec/, "docs explain how to run code");
+    assert.match(
+      azulContents,
+      /ReplicatedStorage/,
+      "docs list the synced service",
+    );
+    assert.ok(
+      fs.readFileSync(claudeDoc, "utf8").includes("@AZUL.md"),
+      "CLAUDE.md imports the generated reference",
+    );
   } finally {
     await daemon?.stop();
     config.syncDir = prevSyncDir;
     config.sourcemapPath = prevSourcemapPath;
     config.port = prevPort;
+    config.projectRoot = prevProjectRoot;
     config.deleteOrphansOnConnect = prevDeleteOrphansOnConnect;
     fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("instance names cannot escape the sync directory", async () => {
+  const tmp = makeTempDir();
+  const outsideDir = makeTempDir("azul-outside-");
+  const prevSyncDir = config.syncDir;
+  const prevSourcemapPath = config.sourcemapPath;
+  const prevPort = config.port;
+  const prevProjectRoot = config.projectRoot;
+  const prevDeleteOrphans = config.deleteOrphansOnConnect;
+  let daemon: SyncDaemon | undefined;
+  try {
+    // Sync dir is a child of tmp so ".." segments have somewhere to escape to
+    config.syncDir = path.join(tmp, "sync");
+    config.sourcemapPath = path.join(tmp, "sourcemap.json");
+    config.port = 0;
+    // Keep generated agent docs inside the temp project, never the repo
+    config.projectRoot = tmp;
+    config.deleteOrphansOnConnect = false;
+
+    daemon = new SyncDaemon();
+
+    // A place whose instance names are traversal sequences and separators
+    (daemon as any).handleStudioMessage({
+      type: "fullSnapshot",
+      data: [
+        {
+          guid: "t1",
+          className: "Folder",
+          name: "..",
+          path: [".."],
+        },
+        {
+          guid: "t2",
+          className: "ModuleScript",
+          name: "pwned",
+          path: ["..", "..", "pwned"],
+          source: "print('escaped')",
+        },
+        {
+          guid: "t3",
+          className: "ModuleScript",
+          name: "a/b\\c",
+          path: ["a/b\\c"],
+          source: "print('separators')",
+        },
+      ],
+    });
+
+    // Nothing may be written above the sync directory
+    assert.strictEqual(
+      fs.existsSync(path.join(tmp, "pwned.luau")),
+      false,
+      "traversal did not write into the sync dir's parent",
+    );
+    assert.strictEqual(
+      fs.existsSync(path.join(path.dirname(tmp), "pwned.luau")),
+      false,
+      "traversal did not write two levels up",
+    );
+
+    // Everything that was written stays under syncDir
+    const written: string[] = [];
+    const walk = (dir: string): void => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const full = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(full);
+        else written.push(full);
+      }
+    };
+    walk(config.syncDir);
+
+    assert.ok(written.length > 0, "some files were still written");
+    for (const file of written) {
+      const relative = path.relative(config.syncDir, file);
+      assert.ok(
+        !relative.startsWith("..") && !path.isAbsolute(relative),
+        `${file} stayed inside the sync directory`,
+      );
+    }
+
+    // Separators in a name collapse instead of creating nested directories
+    assert.strictEqual(
+      fs.existsSync(path.join(config.syncDir, "a")),
+      false,
+      "slash in an instance name did not create a subdirectory",
+    );
+  } finally {
+    await daemon?.stop();
+    config.syncDir = prevSyncDir;
+    config.sourcemapPath = prevSourcemapPath;
+    config.port = prevPort;
+    config.projectRoot = prevProjectRoot;
+    config.deleteOrphansOnConnect = prevDeleteOrphans;
+    fs.rmSync(tmp, { recursive: true, force: true });
+    fs.rmSync(outsideDir, { recursive: true, force: true });
   }
 });
 
@@ -91,11 +210,14 @@ test("scriptChanged creates file when node missing", async () => {
   const prevSyncDir = config.syncDir;
   const prevSourcemapPath = config.sourcemapPath;
   const prevPort = config.port;
+  const prevProjectRoot = config.projectRoot;
   let daemon: SyncDaemon | undefined;
   try {
     config.syncDir = tmp;
     config.sourcemapPath = path.join(tmp, "sourcemap.json");
     config.port = 0;
+    // Keep generated agent docs inside the temp project, never the repo
+    config.projectRoot = tmp;
 
     daemon = new SyncDaemon();
 
@@ -118,6 +240,7 @@ test("scriptChanged creates file when node missing", async () => {
     config.syncDir = prevSyncDir;
     config.sourcemapPath = prevSourcemapPath;
     config.port = prevPort;
+    config.projectRoot = prevProjectRoot;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });
@@ -127,11 +250,14 @@ test("deleted removes files and updates sourcemap", async () => {
   const prevSyncDir = config.syncDir;
   const prevSourcemapPath = config.sourcemapPath;
   const prevPort = config.port;
+  const prevProjectRoot = config.projectRoot;
   let daemon: SyncDaemon | undefined;
   try {
     config.syncDir = tmp;
     config.sourcemapPath = path.join(tmp, "sourcemap.json");
     config.port = 0;
+    // Keep generated agent docs inside the temp project, never the repo
+    config.projectRoot = tmp;
 
     daemon = new SyncDaemon();
 
@@ -206,6 +332,7 @@ test("deleted removes files and updates sourcemap", async () => {
     config.syncDir = prevSyncDir;
     config.sourcemapPath = prevSourcemapPath;
     config.port = prevPort;
+    config.projectRoot = prevProjectRoot;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
 });

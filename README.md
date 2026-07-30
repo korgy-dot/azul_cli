@@ -24,6 +24,9 @@ While Azul mainly follows this philosophy, it doesn't cut you off from the files
 - - [x] 🏗️ **[Build command](https://azul.ransomwave.games/getting-started/projects/#build-from-an-existing-local-project)**: Sync your local files into Studio with `azul build`.
 - - [x] 📦 **[Push command](https://azul.ransomwave.games/commands/#azul-push)**: Selectively push local files into Studio using `azul push`. Useful when importing external libraries or using package managers (i.e Wally)
 - - [x] 🏛️ **[Fully hermetic builds](https://azul.ransomwave.games/commands/#azul-pack)**: Fully serialize Instance properties using `azul pack`, allowing for clean, reproductible builds when `build`ing or `push`ing.
+- - [x] ⚡ **[Exec command](#running-scripts-in-studio)**: Run Luau inside Studio from your terminal with `azul exec`. Scaffold instances, query the DataModel, or automate edits without leaving the CLI.
+- - [x] 🔌 **One-command plugin install**: `azul plugin install` compiles the companion plugin from source into an `.rbxmx` and drops it in your Studio plugins folder. No Rojo, no Marketplace.
+- - [x] 🤖 **[Agent docs](#agent-docs)**: Syncing generates an `AZUL.md` reference (imported by `CLAUDE.md`) so coding agents know the project layout and commands without being told.
 - - [x] 🔴 **Rojo compatibility mode**: Supports importing from Rojo projects with the `--rojo` flag.
 - - [x] 🗺️ **Automatic sourcemap generation**: Generates a Rojo-compatible `sourcemap.json` so tools like Luau-lsp work out of the box.
 
@@ -70,8 +73,11 @@ Azul offers several advantages over the upcoming Script Sync feature:
    ```ps1
    npm install azul-sync -g
    ```
-3. Install the Azul Companion Plugin to Roblox Studio.
-   - **Guide: [Azul Plugin: Install Instructions](/plugin/README.md)**
+3. Install the Azul Companion Plugin into Roblox Studio, then restart Studio:
+   ```ps1
+   azul plugin install
+   ```
+   - Other install options: **[Azul Plugin: Install Instructions](/plugin/README.md)**
 4. Create a new Folder to house your Azul project and open it in your IDE.
 5. With the terminal in your project folder, run:
    ```
@@ -116,6 +122,83 @@ Azul offers several advantages over the upcoming Script Sync feature:
    azul
    ```
 9. In Roblox Studio, click on the "Connect" button in the Azul plugin.
+
+## Running scripts in Studio
+
+`azul exec` runs Luau inside the connected Studio session and prints whatever it
+logs and returns. This is the fast path for generating instances, inspecting the
+live DataModel, or automating edits from a terminal or a coding agent — no
+round-trip through a script file you have to remember to delete.
+
+```ps1
+# Inline
+azul exec -e "return #workspace:GetDescendants()"
+
+# From a file, with arguments
+azul exec ./scripts/scaffold.luau --args '{"service":"ReplicatedStorage","name":"Shared"}'
+
+# Machine-readable output for agents and CI
+azul exec ./scripts/audit.luau --json
+```
+
+Return values come back structurally encoded rather than stringified, so a
+`Vector3` arrives as `{"__type":"Vector3","x":1,"y":2,"z":3}` and an Instance as
+`{"__type":"Instance","path":"...","class":"..."}`. The human-readable output
+prints them in Luau form; `--json` gives you the raw shape to parse.
+
+Inside the script, arguments arrive as the vararg:
+
+```lua
+local args = ...
+
+local folder = Instance.new("Folder")
+folder.Name = args.name
+folder.Parent = game:GetService(args.service)
+
+return folder:GetFullName()
+```
+
+A few things worth knowing:
+
+- **Changes sync normally.** Instances your script creates flow back to disk
+  through the usual sync, so `azul exec` is a practical way to generate files.
+- **One Undo reverses a run.** Everything a script does is grouped into a single
+  ChangeHistory waypoint, named with `--waypoint` if you want a custom label.
+- **Exit codes are distinct**: `0` the script succeeded, `1` the script itself
+  errored (its message and traceback are printed), `2` it never ran — Studio
+  wasn't connected, the run timed out, or the input was invalid.
+- If a daemon is already running, `exec` reuses its Studio connection. If not, it
+  starts a temporary server and waits for the plugin to connect.
+- Scripts run in edit mode in the plugin's security context. `--timeout` caps how
+  long to wait (default 30 seconds).
+
+### A note on trust
+
+The daemon binds to `127.0.0.1` by default. The Studio connection is
+unauthenticated, so anything that can reach the port can read your project and
+run code in Studio. Only pass `--host` to widen that on a network you trust.
+
+## Agent docs
+
+When Azul syncs a Studio session it writes two files into your project root so
+coding agents don't have to guess how the project works:
+
+- **`AZUL.md`** — a generated reference covering the directory layout, which
+  classes round-trip as files, how to run code with `azul exec`, and the
+  command list. It reflects your actual project: the services that synced and
+  the current script count.
+- **`CLAUDE.md`** — gets a single `@AZUL.md` import line, which Claude Code
+  resolves as an inline import.
+
+Both are safe to edit. Generated content lives between
+`<!-- azul:generated:start -->` and `<!-- azul:generated:end -->` markers, and a
+resync replaces only that block — notes you write above or below it are kept.
+If you already have a `CLAUDE.md`, Azul never rewrites it; it appends the
+import line once and leaves everything else alone.
+
+Set `"generateAgentDocs": false` in your config (`azul config`) to turn this
+off, or `"projectRoot"` to write them somewhere other than the working
+directory.
 
 ## Recommended Tools & Extensions
 

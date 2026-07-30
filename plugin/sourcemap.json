@@ -825,6 +825,14 @@
               ]
             },
             {
+              "name": "ScriptRunner",
+              "className": "ModuleScript",
+              "guid": "12046",
+              "filePaths": [
+                "sync/ReplicatedFirst/AzulCompanionPlugin/ScriptRunner.luau"
+              ]
+            },
+            {
               "name": "Serializer",
               "className": "ModuleScript",
               "guid": "12045",
