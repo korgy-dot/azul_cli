@@ -10,7 +10,8 @@ import { PushCommand } from "./push.js";
 import { PackCommand } from "./pack.js";
 import { ExecCommand } from "./exec.js";
 import { PluginCommand } from "./plugin.js";
-import { warnIfDaemonRunning } from "./daemonRegistry.js";
+import { StatusCommand } from "./status.js";
+import { checkForDaemonConflicts, warnIfDaemonRunning } from "./daemonRegistry.js";
 import { parseCliArgs } from "./util/cliArgs.js";
 import { getCurrentVersion, getLatestVersion } from "./util/versionUtils.js";
 import { prompt } from "./util/prompt.js";
@@ -51,6 +52,7 @@ ${c.bold}Commands:${c.reset}
   ${c.bold}push${c.reset}                      Selective push using mappings (place config or -s/-d)
   ${c.bold}pack${c.reset}                      Serialize Studio instance properties into sourcemap.json
   ${c.bold}exec${c.reset}                      Run a Luau script inside Roblox Studio and print its output
+  ${c.bold}status${c.reset}                    Report whether a daemon is running and Studio is connected
   ${c.bold}plugin install${c.reset}            Build the companion plugin and install it into Roblox Studio
   ${c.bold}plugin build${c.reset}              Build the companion plugin to a .rbxmx without installing
   ${c.bold}config${c.reset}                    Open the Azul config file in your default editor
@@ -94,6 +96,9 @@ ${c.bold}Exec Options:${c.reset}
   --waypoint <name>         ChangeHistory waypoint name for undo (default: "azul exec")
   --port <number>           Daemon port to talk to (default: the running daemon)
   --standalone              Don't require a daemon; listen and wait for Studio
+
+${c.bold}Status Options:${c.reset}
+  --json                    Print the result as JSON (for agents/automation)
 
 ${c.bold}Plugin Options:${c.reset}
   ${c.dim}azul plugin install | azul plugin build${c.reset}
@@ -421,6 +426,11 @@ if (parsedArgs.command === "exec") {
   process.exit(exitCode);
 }
 
+if (parsedArgs.command === "status") {
+  const exitCode = await new StatusCommand({ json: parsedArgs.json }).run();
+  process.exit(exitCode);
+}
+
 if (parsedArgs.command === "pack") {
   let scriptsOnly = parsedArgs.scriptsOnly;
 
@@ -442,6 +452,8 @@ if (parsedArgs.command === "pack") {
   log.info("Pack command completed.");
   process.exit(0);
 }
+
+checkForDaemonConflicts(config.projectRoot);
 
 const liveDaemon = new SyncDaemon();
 liveDaemon.start();

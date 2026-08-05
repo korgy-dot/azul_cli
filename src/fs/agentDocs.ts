@@ -25,7 +25,7 @@ const BLOCK_START = "<!-- azul:generated:start -->";
 const BLOCK_END = "<!-- azul:generated:end -->";
 
 /** Bumped when the generated block changes, so stale docs are refreshed */
-const DOC_VERSION = 1;
+const DOC_VERSION = 2;
 
 export interface AgentDocsResult {
   azulMdChanged: boolean;
@@ -87,6 +87,33 @@ running; that is the whole point of the daemon.
 Do not hand-create files for instances that do not exist in Studio and expect
 them to appear — use \`azul exec\` (below) or create them in Studio.
 
+Sync is push-based over an open connection, not polling — expect a change to
+land within about a second. If a file you just edited doesn't show up in
+Studio (or vice versa) within a few seconds, that is a real problem, not
+normal lag: run \`azul status\` before assuming anything and reaching for a
+manual push (see "Which path do I use?" below).
+
+## Which path do I use?
+
+Three different things look similar but are not interchangeable. Pick based
+on what you're touching:
+
+- **Editing an instance that already exists and already has a file on disk?**
+  Just edit the file. Live sync carries it over; no command needed.
+- **Creating a new instance?** New files on disk do **not** round-trip on
+  their own — Azul only writes files for instances it already knows about.
+  Use \`azul exec\` to create the instance in Studio (see below); the file for
+  it appears automatically once Studio reports it back.
+- **A tracked file looks out of sync and \`azul status\` confirms Studio is
+  connected?** Don't hand-roll a fix. Use
+  \`azul push -s <file> -d <StudioPath>\` to force that one file's on-disk
+  content into Studio — it reads the file directly, so there's no need to
+  embed source as a string inside an \`exec\` script. Reach for \`build\`/\`push\`
+  only as this kind of explicit, occasional correction, never as the normal
+  way to apply an edit.
+- **Not sure which of the above applies?** Ask, or run \`azul status\` first —
+  don't guess and push "just in case."
+
 ## Running code in Studio
 
 \`azul exec\` runs Luau inside the live Studio session. Use it to inspect the
@@ -132,15 +159,23 @@ What to expect back:
   single ChangeHistory waypoint.
 - Scripts run in **edit mode**, not a playtest. There is no player, and
   runtime-only APIs behave accordingly.
+- **\`require()\` results are cached for the life of the Studio session**, same
+  as normal Luau. If a script's module was already required before you pushed
+  a change to it, an \`exec\` that calls \`require()\` again can hand back the
+  stale cached result even though the file on disk (and the instance's
+  \`.Source\`) is current. This is not a sync failure — it means the change
+  hasn't actually run yet. Nothing short of ending the Studio session clears
+  that cache; reconnecting Azul or resyncing files does not touch it.
 
 ## Other commands
 
 | Command | Use |
 | --- | --- |
 | \`azul\` | Start the sync daemon (run this first; everything else needs it) |
+| \`azul status\` | Report whether a daemon is running and Studio is connected — check this before assuming sync failed |
 | \`azul exec\` | Run Luau in Studio |
 | \`azul build\` | Push the whole local project into Studio |
-| \`azul push -s <dir> -d <path>\` | Push one directory to a Studio path |
+| \`azul push -s <path> -d <StudioPath>\` | Push one file or directory to a Studio path (also the supported way to force-resync a single out-of-sync file) |
 | \`azul pack\` | Serialize instance properties into \`sourcemap.json\` |
 | \`azul plugin install\` | (Re)install the Studio companion plugin, then restart Studio |
 
@@ -149,9 +184,27 @@ What to expect back:
 ## Gotchas
 
 - **The daemon must be running** and the Studio plugin connected. If \`exec\`
-  exits \`2\` saying Studio is not connected, that is the cause.
+  exits \`2\` saying Studio is not connected, that is the cause. Run
+  \`azul status\` to check both at once instead of guessing.
+- **A bare \`azul\` always resolves its own port and sync directory from the
+  flags it was actually given.** If the project's usual launch command passes
+  \`--sync-dir\`/\`--port\` (check for a launch script before assuming
+  defaults), running plain \`azul\` starts an unrelated second daemon instead
+  of attaching to the one already running — Studio stays connected to
+  whichever daemon it dialed first, so the new one just sits there looking
+  like sync has stopped. Azul refuses to start a duplicate for the exact same
+  project and warns about any others it finds running elsewhere on the
+  machine, but a mismatched \`--sync-dir\` still looks like a different
+  project to it. Match the launch command exactly, or check \`azul status\`
+  first.
+- **"Reconnecting" only resends the file/instance snapshot** — the daemon
+  rewrites disk files from Studio's current DataModel and vice versa. It does
+  **not** restart the Studio session or clear its Luau VM state (see the
+  \`require()\` caching note above). A clean VM means actually closing and
+  reopening the place in Studio, not just letting Azul resync.
 - **\`build\` and \`push\` overwrite Studio.** They are not the normal path;
-  live sync is. Do not reach for them to apply an ordinary code edit.
+  live sync is. Do not reach for them to apply an ordinary code edit — use
+  them only for the cases described in "Which path do I use?" above.
 - The daemon binds to \`127.0.0.1\`. The Studio connection is unauthenticated,
   so do not widen it with \`--host\` on an untrusted network.
 - Duplicate sibling names get a \`__<guid>\` suffix on disk to stay unique.

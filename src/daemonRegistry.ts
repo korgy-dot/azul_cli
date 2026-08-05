@@ -177,3 +177,60 @@ export function warnIfDaemonRunning(commandName: string): void {
     `Studio is connected to it, so '${commandName}' may wait for a connection that never arrives. Stop the daemon first.`,
   );
 }
+
+/**
+ * Guard against starting a second live-sync daemon by accident.
+ *
+ * A daemon started with flags that don't match the project's usual launch
+ * command (e.g. a bare `azul` where the project's Start.bat passes
+ * `--sync-dir`/`--port`) resolves a different `projectRoot` and binds a free
+ * port instead of erroring — Studio stays attached to whichever daemon it
+ * already has a WebSocket open to, and the new one just sits there looking
+ * like sync has stopped. Surface both cases before that happens:
+ *
+ * - another daemon already serves this exact project root: refuse to start,
+ *   since a duplicate can only ever be idle (Studio can be connected to one
+ *   daemon at a time) and would masquerade as a sync failure.
+ * - other daemons exist for different project roots: not necessarily wrong
+ *   (multiple projects can run at once), but worth a nudge in case it is a
+ *   flag mismatch rather than an intentional second project.
+ */
+export function checkForDaemonConflicts(projectRoot: string): void {
+  const resolvedRoot = path.resolve(projectRoot).toLowerCase();
+  const live = readLiveDaemonRecords();
+  if (live.length === 0) return;
+
+  const exact = live.find(
+    (record) => path.resolve(record.projectRoot).toLowerCase() === resolvedRoot,
+  );
+
+  if (exact) {
+    log.error(
+      `Azul is already running for this project (pid ${exact.pid}, port ${exact.port}, started ${exact.startedAt}).`,
+    );
+    log.error(
+      "Studio can only be connected to one daemon at a time, so a second one for the same project would just sit idle -- refusing to start it.",
+    );
+    log.info(
+      `Stop the existing daemon first (Ctrl+C in its terminal, or stop pid ${exact.pid}), then run 'azul' again.`,
+    );
+    process.exit(1);
+  }
+
+  const others = live.filter(
+    (record) => path.resolve(record.projectRoot).toLowerCase() !== resolvedRoot,
+  );
+  if (others.length > 0) {
+    log.warn(
+      `${others.length} other Azul daemon(s) already running on this machine:`,
+    );
+    for (const record of others) {
+      log.warn(
+        `  - pid ${record.pid}, port ${record.port}, project ${record.projectRoot}`,
+      );
+    }
+    log.warn(
+      "If you expected to attach to one of those instead, check that --sync-dir/--port match your usual launch command (e.g. Start.bat) -- a mismatch starts an unrelated daemon here instead of erroring.",
+    );
+  }
+}

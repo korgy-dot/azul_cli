@@ -37,6 +37,7 @@ export class SyncDaemon {
   >();
   /** Set once the registry record is written, so shutdown removes the right one */
   private registeredProjectRoot: string | null = null;
+  private readonly startedAt = new Date().toISOString();
 
   constructor() {
     this.tree = new TreeManager();
@@ -187,7 +188,12 @@ export class SyncDaemon {
     const url = (req.url ?? "").split("?")[0];
 
     if (req.method === "GET" && url === "/status") {
-      respondJson(200, { connected: this.ipc.isConnected() });
+      respondJson(200, {
+        connected: this.ipc.isConnected(),
+        projectRoot: this.registeredProjectRoot,
+        pid: process.pid,
+        startedAt: this.startedAt,
+      });
       return;
     }
 
