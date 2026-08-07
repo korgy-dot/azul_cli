@@ -25,6 +25,8 @@ While Azul mainly follows this philosophy, it doesn't cut you off from the files
 - - [x] 📦 **[Push command](https://azul.ransomwave.games/commands/#azul-push)**: Selectively push local files into Studio using `azul push`. Useful when importing external libraries or using package managers (i.e Wally)
 - - [x] 🏛️ **[Fully hermetic builds](https://azul.ransomwave.games/commands/#azul-pack)**: Fully serialize Instance properties using `azul pack`, allowing for clean, reproductible builds when `build`ing or `push`ing.
 - - [x] ⚡ **[Exec command](#running-scripts-in-studio)**: Run Luau inside Studio from your terminal with `azul exec`. Scaffold instances, query the DataModel, or automate edits without leaving the CLI.
+- - [x] 🔍 **[Observable sync](#verifying-sync)**: Every patch is acknowledged by Studio, `azul status` reports per-file sync health and uncommitted drafts, `azul diff` compares disk against Studio, and `azul sync --wait` is a real barrier — no more guessing whether a change landed.
+- - [x] ✨ **[New command](#creating-instances-from-the-cli)**: `azul new ReplicatedStorage.Modules.Foo` creates the instance in Studio and hands you its file path when it lands on disk.
 - - [x] 🔌 **One-command plugin install**: `azul plugin install` compiles the companion plugin from source into an `.rbxmx` and drops it in your Studio plugins folder. No Rojo, no Marketplace.
 - - [x] 🤖 **[Agent docs](#agent-docs)**: Syncing generates an `AZUL.md` reference (imported by `CLAUDE.md`) so coding agents know the project layout and commands without being told.
 - - [x] 🔴 **Rojo compatibility mode**: Supports importing from Rojo projects with the `--rojo` flag.
@@ -177,6 +179,53 @@ A few things worth knowing:
 The daemon binds to `127.0.0.1` by default. The Studio connection is
 unauthenticated, so anything that can reach the port can read your project and
 run code in Studio. Only pass `--host` to widen that on a network you trust.
+
+## Verifying sync
+
+Live sync is asynchronous, and "it looks synced" is not a debugging strategy.
+Three commands make the sync state observable and controllable:
+
+```ps1
+# Full health report: per-direction last-sync times, patches in flight,
+# patches that FAILED (disk and Studio divergent), and scripts with
+# uncommitted Studio drafts. --json for automation.
+azul status
+
+# Barrier: flush both directions and return once disk and Studio agree.
+# Exit 0 means everything landed; run it before an exec that reads or
+# mutates script source instead of sleeping and polling.
+azul sync --wait
+
+# Compare one file on disk against what Studio actually has — both the
+# editor text and the committed .Source. Exit 0 in sync, 1 differs.
+azul diff src/ServerScriptService/StatsSystem.server.luau
+azul diff StatsSystem   # bare script names work too
+```
+
+Every disk→Studio patch is acknowledged by the plugin; a patch that fails or
+goes unconfirmed is reported loudly by the daemon and shows up in `azul status`
+as a failed file, instead of disappearing silently.
+
+`azul diff` also understands **script drafts**: when a script is open in Studio
+with uncommitted changes (always the case in Team Create drafts mode), the
+editor text and the committed `.Source` differ — sync targets the editor text,
+but `exec` scripts reading `.Source` (and the running game) see the committed
+version. `diff` and `status` tell you when that's what you're looking at, so a
+draft is no longer mistakable for a sync failure.
+
+## Creating instances from the CLI
+
+New files on disk don't round-trip on their own — Azul needs the instance to
+exist in Studio first. `azul new` does the whole dance in one command: creates
+the instance (missing ancestors become Folders), waits for its file to appear
+on disk, and prints the path.
+
+```ps1
+azul new ReplicatedStorage.Modules.Inventory ModuleScript
+azul new ServerScriptService.Systems.Spawner Script
+```
+
+The creation is a single ChangeHistory waypoint, so one Undo reverses it.
 
 ## Agent docs
 

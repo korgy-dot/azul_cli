@@ -140,6 +140,21 @@ export class FileWatcher {
   }
 
   /**
+   * Fire all debounced changes immediately. Part of the `azul sync --wait`
+   * barrier: nothing may sit in a debounce timer while the CLI is told
+   * "everything is flushed".
+   */
+  public flushPendingChanges(): void {
+    const paths = [...this.debounceTimers.keys()];
+    for (const filePath of paths) {
+      const timer = this.debounceTimers.get(filePath);
+      if (timer) clearTimeout(timer);
+      this.debounceTimers.delete(filePath);
+      this.processFileChange(filePath);
+    }
+  }
+
+  /**
    * Suppress the next change event for a specific file path (normalized)
    */
   public suppressNextChange(filePath: string, expectedSource?: string): void {

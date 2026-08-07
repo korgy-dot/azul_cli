@@ -25,7 +25,7 @@ const BLOCK_START = "<!-- azul:generated:start -->";
 const BLOCK_END = "<!-- azul:generated:end -->";
 
 /** Bumped when the generated block changes, so stale docs are refreshed */
-const DOC_VERSION = 2;
+const DOC_VERSION = 3;
 
 export interface AgentDocsResult {
   azulMdChanged: boolean;
@@ -102,17 +102,24 @@ on what you're touching:
   Just edit the file. Live sync carries it over; no command needed.
 - **Creating a new instance?** New files on disk do **not** round-trip on
   their own — Azul only writes files for instances it already knows about.
-  Use \`azul exec\` to create the instance in Studio (see below); the file for
-  it appears automatically once Studio reports it back.
-- **A tracked file looks out of sync and \`azul status\` confirms Studio is
-  connected?** Don't hand-roll a fix. Use
+  Use \`azul new <StudioPath> [ClassName]\` (e.g.
+  \`azul new ReplicatedStorage.Modules.Inventory ModuleScript\`): it creates
+  the instance in Studio, waits for its file to appear on disk, and prints
+  the path. Then edit that file normally. Missing ancestors are created as
+  Folders, and one Undo reverses the creation.
+- **A file looks out of sync, or you need to verify what Studio actually
+  has?** Run \`azul diff <file>\` (a bare script name like
+  \`azul diff StatsSystem\` works too). It compares disk against both the
+  Studio editor text and the committed \`.Source\`, and tells you whether the
+  difference is a sync failure or an uncommitted draft. Exit code \`0\` means
+  in sync, \`1\` means it differs.
+- **Confirmed divergent (\`azul diff\` exits 1 and it's not a draft)?** Use
   \`azul push -s <file> -d <StudioPath>\` to force that one file's on-disk
-  content into Studio — it reads the file directly, so there's no need to
-  embed source as a string inside an \`exec\` script. Reach for \`build\`/\`push\`
-  only as this kind of explicit, occasional correction, never as the normal
-  way to apply an edit.
-- **Not sure which of the above applies?** Ask, or run \`azul status\` first —
-  don't guess and push "just in case."
+  content into Studio. Reach for \`build\`/\`push\` only as this kind of
+  explicit, occasional correction, never as the normal way to apply an edit.
+- **Not sure which of the above applies?** Run \`azul status\` first — it
+  reports per-direction last-sync times, in-flight and failed patches, and
+  drafts. Don't guess and push "just in case."
 
 ## Running code in Studio
 
@@ -172,8 +179,11 @@ What to expect back:
 | Command | Use |
 | --- | --- |
 | \`azul\` | Start the sync daemon (run this first; everything else needs it) |
-| \`azul status\` | Report whether a daemon is running and Studio is connected — check this before assuming sync failed |
-| \`azul exec\` | Run Luau in Studio |
+| \`azul status\` | Sync health: daemon/Studio state, per-direction last-sync times, in-flight and failed patches, uncommitted drafts. \`--json\` for machine-readable output |
+| \`azul sync --wait\` | Barrier: flush both sync directions and return once disk and Studio agree (exit \`0\`) — use before an \`exec\` that reads/writes script source, or before asserting a change landed |
+| \`azul diff <file>\` | Compare a file on disk with the script's live source in Studio (editor and committed); detects drafts. Exit \`0\` in sync, \`1\` differs |
+| \`azul new <StudioPath> [ClassName]\` | Create an instance in Studio and wait for its file to appear on disk (default class: ModuleScript) |
+| \`azul exec\` | Run Luau in Studio (\`azul exec -\` reads the script from stdin — use this instead of \`-e\` when shell quoting bites; \`--flush\` runs the sync barrier first) |
 | \`azul build\` | Push the whole local project into Studio |
 | \`azul push -s <path> -d <StudioPath>\` | Push one file or directory to a Studio path (also the supported way to force-resync a single out-of-sync file) |
 | \`azul pack\` | Serialize instance properties into \`sourcemap.json\` |
@@ -186,6 +196,26 @@ What to expect back:
 - **The daemon must be running** and the Studio plugin connected. If \`exec\`
   exits \`2\` saying Studio is not connected, that is the cause. Run
   \`azul status\` to check both at once instead of guessing.
+- **Script drafts make \`.Source\` reads stale.** When a script is open in the
+  Studio editor with uncommitted changes (always the case in Team Create
+  drafts mode, and possible any time an editor tab is dirty), the editor text
+  and the committed \`.Source\` differ. Azul syncs the **editor** text, but an
+  \`exec\` script reading \`.Source\` — and the running game — sees the
+  **committed** version. So "\`exec\` shows old code" does not mean sync
+  failed. \`azul status\` lists scripts with uncommitted drafts, and
+  \`azul diff <file>\` says explicitly whether a difference is a draft or a
+  real sync failure. Committing the draft (Studio's Drafts widget) resolves
+  it.
+- **Sync failures are loud now — trust the tooling, not vibes.** Every
+  disk→Studio patch must be acknowledged by Studio; a patch that fails or
+  goes unacknowledged shows up in \`azul status\` as a FAILED file and in the
+  daemon log as \`NOT SYNCED\`/\`NOT CONFIRMED\`. If \`status\` shows no failed
+  patches and no drafts, the file content in Studio matches disk.
+- **Live sync is asynchronous; \`azul sync --wait\` is the barrier.** Disk
+  edits ride debounce timers and Studio-side changes trickle back in batches,
+  so an \`exec\` fired right after an edit can race in-flight syncs (in both
+  directions). Run \`azul sync --wait\` (or pass \`--flush\` to \`exec\`) to
+  drain everything first instead of writing sleep-and-poll loops.
 - **A bare \`azul\` always resolves its own port and sync directory from the
   flags it was actually given.** If the project's usual launch command passes
   \`--sync-dir\`/\`--port\` (check for a launch script before assuming

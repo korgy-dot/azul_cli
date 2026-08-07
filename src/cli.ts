@@ -11,6 +11,9 @@ import { PackCommand } from "./pack.js";
 import { ExecCommand } from "./exec.js";
 import { PluginCommand } from "./plugin.js";
 import { StatusCommand } from "./status.js";
+import { SyncCommand } from "./syncCmd.js";
+import { DiffCommand } from "./diff.js";
+import { NewCommand } from "./newCmd.js";
 import { checkForDaemonConflicts, warnIfDaemonRunning } from "./daemonRegistry.js";
 import { parseCliArgs } from "./util/cliArgs.js";
 import { getCurrentVersion, getLatestVersion } from "./util/versionUtils.js";
@@ -46,13 +49,16 @@ if (parsedArgs.help) {
 ${c.bold}Usage:${c.reset}
   ${c.cyan}azul <command> [options]${c.reset}
 
-${c.bold}Commands:${c.reset} 
+${c.bold}Commands:${c.reset}
   ${c.bold}(no command)${c.reset}              Start live sync daemon
   ${c.bold}build${c.reset}                     One-time push from filesystem into Studio
   ${c.bold}push${c.reset}                      Selective push using mappings (place config or -s/-d)
   ${c.bold}pack${c.reset}                      Serialize Studio instance properties into sourcemap.json
   ${c.bold}exec${c.reset}                      Run a Luau script inside Roblox Studio and print its output
-  ${c.bold}status${c.reset}                    Report whether a daemon is running and Studio is connected
+  ${c.bold}status${c.reset}                    Report daemon/Studio state, per-file sync health, and drafts
+  ${c.bold}sync --wait${c.reset}               Flush both sync directions and wait until disk and Studio agree
+  ${c.bold}diff <file>${c.reset}               Compare a file on disk with its script's source in Studio
+  ${c.bold}new <path> [class]${c.reset}        Create an instance in Studio and wait for its file (default: ModuleScript)
   ${c.bold}plugin install${c.reset}            Build the companion plugin and install it into Roblox Studio
   ${c.bold}plugin build${c.reset}              Build the companion plugin to a .rbxmx without installing
   ${c.bold}config${c.reset}                    Open the Azul config file in your default editor
@@ -88,17 +94,32 @@ ${c.bold}Pack Options:${c.reset}
   --scripts-only            Serialize only scripts and their descendants
 
 ${c.bold}Exec Options:${c.reset}
-  ${c.dim}azul exec <file.luau> | azul exec -e "<code>"${c.reset}
+  ${c.dim}azul exec <file.luau> | azul exec -e "<code>" | <pipe> | azul exec -${c.reset}
   -e, --code <code>         Inline Luau code to run instead of a file
+  ${c.dim}(pass '-' as the file to read the script from stdin — avoids shell quoting issues)${c.reset}
   --args <json>             JSON value passed to the script (read it with 'local args = ...')
   --timeout <seconds>       Max seconds to wait for the script (default: 30)
   --json                    Print the full result (logs, return values, error) as JSON
   --waypoint <name>         ChangeHistory waypoint name for undo (default: "azul exec")
+  --flush                   Run 'sync --wait' first so the script sees current sources
   --port <number>           Daemon port to talk to (default: the running daemon)
   --standalone              Don't require a daemon; listen and wait for Studio
 
 ${c.bold}Status Options:${c.reset}
   --json                    Print the result as JSON (for agents/automation)
+
+${c.bold}Sync Options:${c.reset}
+  ${c.dim}azul sync --wait${c.reset}
+  --timeout <seconds>       Max seconds to wait for the flush (default: 10)
+  --json                    Print the flush result as JSON
+
+${c.bold}Diff Options:${c.reset}
+  ${c.dim}azul diff <file> — path under the sync dir, or a bare script name${c.reset}
+  --json                    Print disk/editor/committed sources as JSON
+
+${c.bold}New Options:${c.reset}
+  ${c.dim}azul new ReplicatedStorage.Modules.Foo [ModuleScript|Script|LocalScript|<class>]${c.reset}
+  --json                    Print the creation result as JSON
 
 ${c.bold}Plugin Options:${c.reset}
   ${c.dim}azul plugin install | azul plugin build${c.reset}
@@ -141,10 +162,14 @@ if (
   (currentPath.includes(`\\${config.syncDir}`) ||
     currentPath.includes(`/${config.syncDir}`)) &&
   !parsedArgs.noWarn &&
-  // Neither exec nor plugin writes to the sync directory, and their callers are
-  // often non-interactive (agents, first-time setup) where a prompt would hang
+  // None of these write to the sync directory, and their callers are often
+  // non-interactive (agents, first-time setup) where a prompt would hang
   parsedArgs.command !== "exec" &&
-  parsedArgs.command !== "plugin"
+  parsedArgs.command !== "plugin" &&
+  parsedArgs.command !== "status" &&
+  parsedArgs.command !== "sync" &&
+  parsedArgs.command !== "diff" &&
+  parsedArgs.command !== "new"
 ) {
   log.warn(
     `Looks like you're trying to run Azul from within a '${config.syncDir}' directory. Running Azul here will create a directory like "/${config.syncDir}/${config.syncDir}/", which may be unintended.`,
@@ -421,6 +446,7 @@ if (parsedArgs.command === "exec") {
     // For exec, --port names the daemon to dial rather than a port to bind
     explicitPort: parsedArgs.port,
     standalone: parsedArgs.standalone,
+    flush: parsedArgs.flush,
   }).run();
 
   process.exit(exitCode);
@@ -428,6 +454,35 @@ if (parsedArgs.command === "exec") {
 
 if (parsedArgs.command === "status") {
   const exitCode = await new StatusCommand({ json: parsedArgs.json }).run();
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "sync") {
+  const exitCode = await new SyncCommand({
+    timeoutSeconds: parsedArgs.timeout,
+    json: parsedArgs.json,
+    explicitPort: parsedArgs.port,
+  }).run();
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "diff") {
+  const exitCode = await new DiffCommand({
+    // Second positional: the file or script name to compare
+    target: parsedArgs.scriptFile,
+    json: parsedArgs.json,
+    explicitPort: parsedArgs.port,
+  }).run();
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "new") {
+  const exitCode = await new NewCommand({
+    studioPath: parsedArgs.scriptFile,
+    className: parsedArgs.classNameArg,
+    json: parsedArgs.json,
+    explicitPort: parsedArgs.port,
+  }).run();
   process.exit(exitCode);
 }
 
@@ -451,6 +506,15 @@ if (parsedArgs.command === "pack") {
 
   log.info("Pack command completed.");
   process.exit(0);
+}
+
+// Anything that got this far and still carries a command is a typo. Starting
+// the daemon anyway used to silently spawn a second, competing daemon.
+if (parsedArgs.command !== null) {
+  log.error(
+    `Unknown command "${parsedArgs.command}". Run 'azul --help' for the list of commands, or plain 'azul' to start the sync daemon.`,
+  );
+  process.exit(1);
 }
 
 checkForDaemonConflicts(config.projectRoot);

@@ -613,14 +613,26 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 				self.lastPatchTime[message.guid] = tick()
 
 				self.applyingPatch = true
-				AzulService.setScriptSource(instance :: Script, message.source)
+				local applied = AzulService.setScriptSource(instance :: Script, message.source)
 
 				task.delay(0.2, function()
 					self.applyingPatch = false
 					setOutboundSuppressed(false)
 				end)
 
-				self:infoPrint("Updated script:", `{instance.Parent}.{instance.Name}`)
+				if applied then
+					self:infoPrint("Updated script:", `{instance.Parent}.{instance.Name}`)
+				end
+
+				-- Ack every patch: the daemon treats a missing ack as a failed
+				-- sync, so a stalled patch is loud on the CLI side instead of silent.
+				sendMessage("patchApplied", {
+					data = {
+						guid = message.guid,
+						ok = applied == true,
+						error = if applied then nil else "UpdateSourceAsync failed (see Studio output)",
+					},
+				})
 
 				task.delay(0.2, function()
 					task.wait(0.2)
@@ -633,6 +645,13 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 					count += 1
 				end
 				warn("[Azul]: Total tracked instances:", count)
+				sendMessage("patchApplied", {
+					data = {
+						guid = message.guid,
+						ok = false,
+						error = "instance not found for GUID (not tracked this session)",
+					},
+				})
 			end
 		elseif message.type == "requestSnapshot" then
 			implicitHandshake()
@@ -741,6 +760,162 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 
 				sendMessage("runScriptResult", { data = result })
 			end)
+		elseif message.type == "flushRequest" then
+			implicitHandshake()
+			-- A flush is a barrier, not a debounce: force every queued script
+			-- change out now, even ones still inside their debounce window.
+			for guid in pairs(self.pendingScriptChanges) do
+				self.pendingScriptChangeReady[guid] = true
+			end
+			flushOutboundQueues()
+			-- The WebSocket is ordered, so everything above arrives at the
+			-- daemon before this confirmation does.
+			sendMessage("flushComplete", { data = { id = message.id } })
+		elseif message.type == "readSource" then
+			implicitHandshake()
+			local instance = self.guidMap[message.guid]
+			if instance and AzulService.isScript(instance) then
+				local scriptInstance = instance :: Script
+				local editorOk, editorSource = pcall(function()
+					return ScriptEditorService:GetEditorSource(scriptInstance)
+				end)
+				local committedOk, committedSource = pcall(function() return scriptInstance.Source end)
+				sendMessage("sourceReport", {
+					data = {
+						id = message.id,
+						guid = message.guid,
+						ok = true,
+						editorSource = if editorOk then editorSource else nil,
+						committedSource = if committedOk then committedSource else nil,
+						hasDraft = editorOk and committedOk and editorSource ~= committedSource,
+					},
+				})
+			else
+				sendMessage("sourceReport", {
+					data = {
+						id = message.id,
+						guid = message.guid,
+						ok = false,
+						error = "instance not found or not a script",
+					},
+				})
+			end
+		elseif message.type == "statusRequest" then
+			implicitHandshake()
+			local drafts: { string } = {}
+			local draftSeen: { [string]: boolean } = {}
+
+			-- Open editor documents whose text differs from the committed
+			-- Source. This is the "unsaved draft" that makes .Source reads
+			-- stale — cheap to check because only open documents count.
+			local okDocs, docs = pcall(function() return ScriptEditorService:GetScriptDocuments() end)
+			if okDocs and docs then
+				for _, doc in ipairs(docs) do
+					local okScript, docScript = pcall(function() return doc:GetScript() end)
+					if okScript and docScript then
+						local okText, text = pcall(function() return doc:GetText() end)
+						local okSrc, src = pcall(function() return (docScript :: Script).Source end)
+						if okText and okSrc and text ~= src then
+							local fullName = docScript:GetFullName()
+							if not draftSeen[fullName] then
+								draftSeen[fullName] = true
+								table.insert(drafts, fullName)
+							end
+						end
+					end
+				end
+			end
+
+			-- Team Create drafts (DraftsService errors outside collaborative sessions)
+			pcall(function()
+				local DraftsService = game:GetService("DraftsService")
+				for _, draftScript in ipairs(DraftsService:GetDrafts()) do
+					local fullName = draftScript:GetFullName()
+					if not draftSeen[fullName] then
+						draftSeen[fullName] = true
+						table.insert(drafts, fullName)
+					end
+				end
+			end)
+
+			local pendingOutbound = 0
+			for _ in pairs(self.pendingInstanceUpdates) do
+				pendingOutbound += 1
+			end
+			for _ in pairs(self.pendingScriptChanges) do
+				pendingOutbound += 1
+			end
+			for _ in pairs(self.pendingDeletes) do
+				pendingOutbound += 1
+			end
+
+			sendMessage("statusReport", {
+				data = {
+					id = message.id,
+					drafts = drafts,
+					pendingOutbound = pendingOutbound,
+				},
+			})
+		elseif message.type == "createInstance" then
+			implicitHandshake()
+
+			local segments = message.path
+			local className = message.className
+			if type(segments) ~= "table" or #segments < 2 or type(className) ~= "string" then
+				sendMessage("createInstanceResult", {
+					data = { id = message.id, ok = false, error = "invalid path or className" },
+				})
+				return
+			end
+
+			local ok, guidOrErr = pcall(function()
+				local parentSegments = table.move(segments, 1, #segments - 1, 1, {})
+				local name = segments[#segments]
+				local parent = AzulService.getOrCreatePath(parentSegments)
+
+				local existing = parent:FindFirstChild(name)
+				if existing and existing.ClassName == className then
+					return AzulService.getOrCreateGUID(existing, self.trackedInstances, self.guidMap, self.usedGuids)
+				end
+
+				local waypointName = if type(message.waypoint) == "string" then message.waypoint else "azul new"
+				local recordingOk, recording = pcall(
+					function() return ChangeHistoryService:TryBeginRecording(waypointName) end
+				)
+
+				local newInstance = Instance.new(className)
+				newInstance.Name = name
+				newInstance.Parent = parent
+
+				if recordingOk and recording then
+					pcall(
+						function()
+							ChangeHistoryService:FinishRecording(recording, Enum.FinishRecordingOperation.Commit, nil)
+						end
+					)
+				end
+
+				-- Queue it through the normal outbound path synchronously —
+				-- DescendantAdded may be deferred, and the daemon is waiting
+				-- for the file to appear.
+				onInstanceAdded(newInstance)
+				return AzulService.getOrCreateGUID(newInstance, self.trackedInstances, self.guidMap, self.usedGuids)
+			end)
+
+			if ok then
+				-- Push the new instance out before replying so the daemon sees
+				-- the file write first (ordered socket), not after a batch window.
+				for guid in pairs(self.pendingScriptChanges) do
+					self.pendingScriptChangeReady[guid] = true
+				end
+				flushOutboundQueues()
+				self:infoPrint(`Created {className} at {table.concat(segments, ".")}`)
+				sendMessage("createInstanceResult", { data = { id = message.id, ok = true, guid = guidOrErr } })
+			else
+				sendMessage("createInstanceResult", {
+					data = { id = message.id, ok = false, error = tostring(guidOrErr) },
+				})
+			end
 		elseif message.type == "requestPushConfig" then
 			sendDaemonConfig(true)
 		elseif message.type == "handshakeAck" then

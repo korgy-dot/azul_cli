@@ -46,7 +46,12 @@ export type StudioPayloadMessage =
   | ClientDisconnect
   | PushConfigMessage
   | HandshakeMessageStudio
-  | RunScriptResultMessage;
+  | RunScriptResultMessage
+  | PatchAppliedMessage
+  | FlushCompleteMessage
+  | SourceReportMessage
+  | StatusReportMessage
+  | CreateInstanceResultMessage;
 
 export interface BatchMessage {
   type: "batch";
@@ -145,11 +150,81 @@ export interface ExecResult {
   logs: ExecLogEntry[];
   /** Execution time in seconds */
   duration: number;
+  /**
+   * True when the script never ran (e.g. the daemon shut down mid-request).
+   * Lets the CLI exit 2 (transport failure) instead of 1 (script error).
+   */
+  transportFailure?: boolean;
 }
 
 export interface RunScriptResultMessage {
   type: "runScriptResult";
   data: ExecResult;
+}
+
+/**
+ * Ack for a `patchScript`. The daemon treats a patch without one as failed
+ * after a timeout, so a stalled disk→Studio sync is loud instead of silent.
+ */
+export interface PatchAppliedMessage {
+  type: "patchApplied";
+  data: {
+    guid: string;
+    ok: boolean;
+    error?: string;
+  };
+}
+
+/**
+ * Plugin finished flushing its outbound queues in response to `flushRequest`.
+ * Because the WebSocket is ordered, everything the plugin had queued arrives
+ * before this message does.
+ */
+export interface FlushCompleteMessage {
+  type: "flushComplete";
+  data: { id: string };
+}
+
+/**
+ * The live source of one script, for `azul diff`. `editorSource` is what the
+ * Script Editor shows; `committedSource` is the instance's `.Source` — they
+ * differ when the script has an uncommitted draft.
+ */
+export interface SourceReportMessage {
+  type: "sourceReport";
+  data: {
+    id: string;
+    guid: string;
+    ok: boolean;
+    editorSource?: string;
+    committedSource?: string;
+    hasDraft?: boolean;
+    error?: string;
+  };
+}
+
+/**
+ * Plugin-side sync state, for `azul status`.
+ */
+export interface StatusReportMessage {
+  type: "statusReport";
+  data: {
+    id: string;
+    /** GetFullName() of scripts whose editor/draft text differs from the committed Source */
+    drafts: string[];
+    /** Studio→disk messages queued in the plugin but not yet sent */
+    pendingOutbound: number;
+  };
+}
+
+export interface CreateInstanceResultMessage {
+  type: "createInstanceResult";
+  data: {
+    id: string;
+    ok: boolean;
+    guid?: string;
+    error?: string;
+  };
 }
 
 /**
@@ -165,7 +240,41 @@ export type DaemonMessage =
   | RequestPushConfigMessage
   | PushSnapshotMessage
   | HandshakeAckMessage
-  | RunScriptMessage;
+  | RunScriptMessage
+  | FlushRequestMessage
+  | ReadSourceMessage
+  | StatusRequestMessage
+  | CreateInstanceMessage;
+
+/** Ask the plugin to flush its outbound queues now and reply with flushComplete */
+export interface FlushRequestMessage {
+  type: "flushRequest";
+  id: string;
+}
+
+/** Ask the plugin for a script's live editor + committed source */
+export interface ReadSourceMessage {
+  type: "readSource";
+  id: string;
+  guid: string;
+}
+
+/** Ask the plugin for its sync state (drafts, queued outbound messages) */
+export interface StatusRequestMessage {
+  type: "statusRequest";
+  id: string;
+}
+
+/** Create an instance in Studio (used by `azul new`); parents are created as Folders */
+export interface CreateInstanceMessage {
+  type: "createInstance";
+  id: string;
+  /** Full path including the new instance's name, e.g. ["ReplicatedStorage","Modules","Foo"] */
+  path: string[];
+  className: string;
+  /** ChangeHistory waypoint name (default "azul new") */
+  waypoint?: string;
+}
 
 export interface RunScriptMessage {
   type: "runScript";

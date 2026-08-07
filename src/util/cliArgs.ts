@@ -35,6 +35,13 @@ export interface ParsedCliArgs {
   json: boolean;
   waypoint?: string;
   standalone: boolean;
+  flush: boolean;
+
+  //   Sync options
+  wait: boolean;
+
+  //   New options (third positional: class name)
+  classNameArg?: string;
 
   //   Plugin options
   subcommand?: string;
@@ -81,6 +88,10 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       json: { type: "boolean" },
       waypoint: { type: "string" },
       standalone: { type: "boolean" },
+      flush: { type: "boolean" },
+
+      // Sync options
+      wait: { type: "boolean" },
 
       // Plugin options
       "plugin-dir": { type: "string" },
@@ -128,6 +139,9 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     json: getBooleanOption(values, "json"),
     waypoint: getStringOption(values, "waypoint"),
     standalone: getBooleanOption(values, "standalone"),
+    flush: getBooleanOption(values, "flush"),
+    wait: getBooleanOption(values, "wait"),
+    classNameArg: positionals[2],
     subcommand: positionals[1],
     pluginDir: getStringOption(values, "plugin-dir"),
   };

@@ -12,11 +12,18 @@ import { SourcemapGenerator } from "./sourcemap/generator.js";
 import { log } from "./util/log.js";
 import { config, initializeConfig } from "./config.js";
 import { generateGUID } from "./util/id.js";
+import { SyncStateTracker } from "./syncState.js";
 import type { ExecResult, StudioMessage } from "./ipc/messages.js";
 
 const EXEC_DEFAULT_TIMEOUT_MS = 30_000;
 const EXEC_MAX_TIMEOUT_MS = 600_000;
 const EXEC_MAX_BODY_BYTES = 32 * 1024 * 1024; // 32 MB
+/** How long a patchScript may go unacked before it is declared failed */
+const PATCH_ACK_TIMEOUT_MS = 10_000;
+/** How long /status waits for the plugin's statusReport before giving up */
+const PLUGIN_STATUS_TIMEOUT_MS = 2_000;
+const FLUSH_DEFAULT_TIMEOUT_MS = 10_000;
+const NEW_INSTANCE_TIMEOUT_MS = 15_000;
 
 /**
  * Main orchestrator for the Azul daemon
@@ -35,6 +42,22 @@ export class SyncDaemon {
     string,
     { resolve: (result: ExecResult) => void; timer: NodeJS.Timeout }
   >();
+  /** Correlated request/response with the plugin (flush, readSource, status, createInstance) */
+  private pendingPluginRequests = new Map<
+    string,
+    { resolve: (data: unknown) => void; timer: NodeJS.Timeout }
+  >();
+  /** patchScript sends awaiting a patchApplied ack, keyed by guid */
+  private pendingPatchAcks = new Map<
+    string,
+    { filePath: string; timer: NodeJS.Timeout }
+  >();
+  /** `azul new` waiters: resolve once the file for a guid lands on disk */
+  private fileAppearWaiters = new Map<
+    string,
+    { resolve: (filePath: string) => void; timer: NodeJS.Timeout }
+  >();
+  private syncState = new SyncStateTracker();
   /** Set once the registry record is written, so shutdown removes the right one */
   private registeredProjectRoot: string | null = null;
   private readonly startedAt = new Date().toISOString();
@@ -139,6 +162,17 @@ export class SyncDaemon {
         this.handleRunScriptResult(message.data);
         break;
 
+      case "patchApplied":
+        this.handlePatchApplied(message.data);
+        break;
+
+      case "flushComplete":
+      case "sourceReport":
+      case "statusReport":
+      case "createInstanceResult":
+        this.resolvePluginRequest(message.data);
+        break;
+
       case "clientDisconnect":
         log.info("Studio requested daemon shutdown");
         void (async () => {
@@ -173,6 +207,84 @@ export class SyncDaemon {
   }
 
   /**
+   * Studio confirmed (or rejected) a disk→Studio patch. Without this ack a
+   * patch is declared failed after PATCH_ACK_TIMEOUT_MS — a stalled sync must
+   * never be silent.
+   */
+  private handlePatchApplied(data: {
+    guid: string;
+    ok: boolean;
+    error?: string;
+  }): void {
+    if (!data || typeof data.guid !== "string") return;
+
+    const pending = this.pendingPatchAcks.get(data.guid);
+    if (pending) {
+      clearTimeout(pending.timer);
+      this.pendingPatchAcks.delete(data.guid);
+    }
+
+    this.syncState.recordPatchResult(data.guid, data.ok === true, data.error);
+
+    if (data.ok !== true) {
+      const filePath = pending?.filePath ?? data.guid;
+      log.error(
+        `Studio REJECTED the patch for ${filePath}: ${data.error ?? "unknown error"}. ` +
+          `Disk and Studio are now divergent for this file — 'azul diff' shows the difference, ` +
+          `'azul push' can force the disk version in.`,
+      );
+    }
+  }
+
+  /** Resolve a correlated flush/readSource/status/createInstance request */
+  private resolvePluginRequest(data: { id?: string } | undefined): void {
+    if (!data || typeof data.id !== "string") {
+      log.warn("Received plugin response without a valid id; ignoring");
+      return;
+    }
+    const pending = this.pendingPluginRequests.get(data.id);
+    if (!pending) return;
+    this.pendingPluginRequests.delete(data.id);
+    clearTimeout(pending.timer);
+    pending.resolve(data);
+  }
+
+  /**
+   * Send a correlated request to the plugin and wait for its response.
+   * Resolves null on timeout or when Studio is not connected — an old plugin
+   * that doesn't know the message type simply never answers.
+   */
+  private requestFromPlugin<T>(
+    build: (id: string) => Parameters<IPCServer["send"]>[0],
+    timeoutMs: number,
+  ): Promise<T | null> {
+    return new Promise((resolve) => {
+      if (!this.ipc.isConnected()) {
+        resolve(null);
+        return;
+      }
+
+      const id = generateGUID();
+      const timer = setTimeout(() => {
+        this.pendingPluginRequests.delete(id);
+        resolve(null);
+      }, timeoutMs);
+
+      this.pendingPluginRequests.set(id, {
+        resolve: (data) => resolve(data as T),
+        timer,
+      });
+
+      const sent = this.ipc.send(build(id));
+      if (!sent) {
+        this.pendingPluginRequests.delete(id);
+        clearTimeout(timer);
+        resolve(null);
+      }
+    });
+  }
+
+  /**
    * Handle local HTTP requests from the CLI (`azul exec`, status checks).
    * WebSocket upgrades bypass this handler entirely.
    */
@@ -185,23 +297,175 @@ export class SyncDaemon {
       res.end(JSON.stringify(body));
     };
 
-    const url = (req.url ?? "").split("?")[0];
+    const [url, queryString] = (req.url ?? "").split("?");
+
+    // Everything but the WebSocket upgrade is a CLI channel: loopback-only.
+    const remote = req.socket.remoteAddress ?? "";
+    const isLoopback =
+      remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
 
     if (req.method === "GET" && url === "/status") {
+      const connected = this.ipc.isConnected();
+
+      // Ask the plugin for its side of the story (drafts, queued outbound
+      // messages). An old plugin or a hung Studio just times out to null.
+      let studio: { drafts: string[]; pendingOutbound: number } | null = null;
+      if (connected) {
+        const report = await this.requestFromPlugin<{
+          drafts?: unknown;
+          pendingOutbound?: unknown;
+        }>(
+          (id) => ({ type: "statusRequest", id }),
+          PLUGIN_STATUS_TIMEOUT_MS,
+        );
+        if (report) {
+          studio = {
+            drafts: Array.isArray(report.drafts)
+              ? report.drafts.filter((d): d is string => typeof d === "string")
+              : [],
+            pendingOutbound:
+              typeof report.pendingOutbound === "number"
+                ? report.pendingOutbound
+                : 0,
+          };
+        }
+      }
+
       respondJson(200, {
-        connected: this.ipc.isConnected(),
+        connected,
         projectRoot: this.registeredProjectRoot,
         pid: process.pid,
         startedAt: this.startedAt,
+        sync: this.syncState.summary(this.fileWriter.getAllMappings().size),
+        studio,
       });
+      return;
+    }
+
+    if (req.method === "POST" && url === "/flush") {
+      if (!isLoopback) {
+        respondJson(403, { error: "flush is only allowed from localhost" });
+        return;
+      }
+
+      let timeoutMs = FLUSH_DEFAULT_TIMEOUT_MS;
+      try {
+        const body = await this.readRequestBody(req, 4096);
+        if (body) {
+          const parsed = JSON.parse(body);
+          if (typeof parsed.timeoutMs === "number" && parsed.timeoutMs > 0) {
+            timeoutMs = Math.min(parsed.timeoutMs, 120_000);
+          }
+        }
+      } catch {
+        // empty/invalid body: use defaults
+      }
+
+      respondJson(200, await this.flushSync(timeoutMs));
+      return;
+    }
+
+    if (req.method === "GET" && url === "/diff") {
+      if (!isLoopback) {
+        respondJson(403, { error: "diff is only allowed from localhost" });
+        return;
+      }
+
+      const params = new URLSearchParams(queryString ?? "");
+      const target = params.get("path");
+      if (!target) {
+        respondJson(400, { error: "Missing 'path' query parameter" });
+        return;
+      }
+
+      const resolved = this.resolveDiffTarget(target);
+      if ("error" in resolved) {
+        respondJson(404, resolved);
+        return;
+      }
+
+      const node = this.tree.getNode(resolved.guid);
+      let diskSource: string | null = null;
+      try {
+        diskSource = fs.readFileSync(resolved.filePath, "utf8");
+      } catch {
+        diskSource = null;
+      }
+
+      const report = this.ipc.isConnected()
+        ? await this.requestFromPlugin<{
+            ok?: boolean;
+            editorSource?: string;
+            committedSource?: string;
+            hasDraft?: boolean;
+            error?: string;
+          }>(
+            (id) => ({ type: "readSource", id, guid: resolved.guid }),
+            5_000,
+          )
+        : null;
+
+      respondJson(200, {
+        filePath: path.relative(this.fileWriter.getBaseDir(), resolved.filePath),
+        guid: resolved.guid,
+        diskSource,
+        daemonSource: node?.source ?? null,
+        studioConnected: this.ipc.isConnected(),
+        studio:
+          report && report.ok
+            ? {
+                editorSource: report.editorSource ?? null,
+                committedSource: report.committedSource ?? null,
+                hasDraft: report.hasDraft === true,
+              }
+            : null,
+        studioError: report && !report.ok ? (report.error ?? "unknown") : null,
+      });
+      return;
+    }
+
+    if (req.method === "POST" && url === "/new") {
+      if (!isLoopback) {
+        respondJson(403, { error: "new is only allowed from localhost" });
+        return;
+      }
+
+      let payload: { path?: unknown; className?: unknown };
+      try {
+        payload = JSON.parse(await this.readRequestBody(req, 64 * 1024));
+      } catch {
+        respondJson(400, { error: "Request body must be valid JSON" });
+        return;
+      }
+
+      const segments = Array.isArray(payload.path)
+        ? payload.path.filter((s): s is string => typeof s === "string" && s.length > 0)
+        : [];
+      const className =
+        typeof payload.className === "string" && payload.className.length > 0
+          ? payload.className
+          : "ModuleScript";
+
+      if (segments.length < 2) {
+        respondJson(400, {
+          error:
+            "path must have at least two segments (a service and an instance name), e.g. ReplicatedStorage.Modules.Foo",
+        });
+        return;
+      }
+
+      if (!this.ipc.isConnected()) {
+        respondJson(503, { error: "Studio is not connected to the daemon" });
+        return;
+      }
+
+      const result = await this.createInstanceInStudio(segments, className);
+      respondJson(result.ok ? 200 : 502, result);
       return;
     }
 
     if (req.method === "POST" && url === "/exec") {
       // Executing arbitrary code in Studio is loopback-only.
-      const remote = req.socket.remoteAddress ?? "";
-      const isLoopback =
-        remote === "127.0.0.1" || remote === "::1" || remote === "::ffff:127.0.0.1";
       if (!isLoopback) {
         respondJson(403, { error: "exec is only allowed from localhost" });
         return;
@@ -221,6 +485,7 @@ export class SyncDaemon {
         args?: unknown;
         waypoint?: unknown;
         timeoutMs?: unknown;
+        flush?: unknown;
       };
       try {
         payload = JSON.parse(body);
@@ -245,6 +510,12 @@ export class SyncDaemon {
           : EXEC_DEFAULT_TIMEOUT_MS,
         EXEC_MAX_TIMEOUT_MS,
       );
+
+      // `azul exec --flush`: drain both sync directions first so the script
+      // sees current sources instead of racing in-flight patches.
+      if (payload.flush === true) {
+        await this.flushSync(FLUSH_DEFAULT_TIMEOUT_MS);
+      }
 
       const result = await this.runScriptInStudio(
         {
@@ -339,6 +610,221 @@ export class SyncDaemon {
   }
 
   /**
+   * The sync barrier behind `azul sync --wait`.
+   *
+   * Order matters: (1) fire any disk changes still sitting in debounce timers,
+   * (2) ask the plugin to flush its outbound queues — the WebSocket is ordered,
+   * so everything it had queued arrives and is processed before its
+   * flushComplete does — then (3) wait for every outstanding patch ack.
+   * When this resolves ok, disk and Studio agree on every tracked file.
+   */
+  private async flushSync(timeoutMs: number): Promise<{
+    ok: boolean;
+    error?: string;
+    studioFlushed: boolean;
+    pendingPatches: number;
+    failedPatches: { filePath: string; error: string; at: string }[];
+  }> {
+    const deadline = Date.now() + timeoutMs;
+
+    this.fileWatcher.flushPendingChanges();
+
+    let studioFlushed = false;
+    if (this.ipc.isConnected()) {
+      const reply = await this.requestFromPlugin<{ id: string }>(
+        (id) => ({ type: "flushRequest", id }),
+        Math.max(500, Math.min(timeoutMs, 10_000)),
+      );
+      studioFlushed = reply !== null;
+    }
+
+    // Wait for every in-flight patch to be acked (or fail)
+    while (this.pendingPatchAcks.size > 0 && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, 50));
+    }
+
+    const pending = this.pendingPatchAcks.size;
+    const failed = this.syncState
+      .getFailedPatches()
+      .map((f) => ({
+        filePath: f.filePath,
+        error: f.error ?? "unknown",
+        at: f.failedAt ?? "",
+      }));
+
+    const connected = this.ipc.isConnected();
+    const ok = connected && studioFlushed && pending === 0 && failed.length === 0;
+
+    let error: string | undefined;
+    if (!connected) {
+      error = "Studio is not connected to the daemon";
+    } else if (!studioFlushed) {
+      error =
+        "Studio never confirmed the flush (plugin may be outdated — run 'azul plugin install' and restart Studio)";
+    } else if (pending > 0) {
+      error = `${pending} patch(es) still unconfirmed after ${timeoutMs}ms`;
+    } else if (failed.length > 0) {
+      error = `${failed.length} file(s) failed to sync`;
+    }
+
+    this.syncState.event(
+      "flush",
+      ok ? "completed" : `incomplete: ${error ?? "unknown"}`,
+    );
+
+    return { ok, error, studioFlushed, pendingPatches: pending, failedPatches: failed };
+  }
+
+  /**
+   * Turn a user-supplied diff target into a tracked file. Accepts an absolute
+   * path, a path relative to the project or sync dir, or a bare name
+   * ("StatsSystem") matched against tracked files' basenames.
+   */
+  private resolveDiffTarget(
+    target: string,
+  ): { guid: string; filePath: string } | { error: string; candidates?: string[] } {
+    const baseDir = this.fileWriter.getBaseDir();
+
+    const candidatePaths = [
+      path.resolve(target),
+      path.resolve(baseDir, target),
+      path.resolve(config.projectRoot, target),
+    ];
+    for (const candidate of candidatePaths) {
+      const guid = this.fileWriter.getGuidByPath(candidate);
+      if (guid) return { guid, filePath: candidate };
+    }
+
+    // Bare-name match: "StatsSystem" should find ".../StatsSystem.module.luau"
+    const normalizedTarget = target.replace(/\\/g, "/").toLowerCase();
+    const matches: { guid: string; filePath: string }[] = [];
+    for (const [guid, mapping] of this.fileWriter.getAllMappings()) {
+      const rel = path
+        .relative(baseDir, mapping.filePath)
+        .replace(/\\/g, "/")
+        .toLowerCase();
+      const stem = path
+        .basename(mapping.filePath)
+        .toLowerCase()
+        .replace(/\.(server|client|module)?\.?(lua|luau)$/, "")
+        .replace(/\.(lua|luau)$/, "");
+      if (
+        rel === normalizedTarget ||
+        rel.endsWith(`/${normalizedTarget}`) ||
+        stem === normalizedTarget
+      ) {
+        matches.push({ guid, filePath: mapping.filePath });
+      }
+    }
+
+    if (matches.length === 1) return matches[0];
+    if (matches.length > 1) {
+      return {
+        error: `"${target}" is ambiguous`,
+        candidates: matches.map((m) => path.relative(baseDir, m.filePath)),
+      };
+    }
+    return { error: `No tracked file matches "${target}"` };
+  }
+
+  /**
+   * `azul new`: create the instance in Studio, then wait for its file to land
+   * on disk through the normal sync path so the caller can edit it immediately.
+   */
+  private async createInstanceInStudio(
+    segments: string[],
+    className: string,
+  ): Promise<{
+    ok: boolean;
+    error?: string;
+    guid?: string;
+    filePath?: string;
+  }> {
+    const reply = await this.requestFromPlugin<{
+      ok?: boolean;
+      guid?: string;
+      error?: string;
+    }>(
+      (id) => ({ type: "createInstance", id, path: segments, className }),
+      NEW_INSTANCE_TIMEOUT_MS,
+    );
+
+    if (!reply) {
+      return {
+        ok: false,
+        error:
+          "Studio never responded to createInstance (plugin may be outdated — run 'azul plugin install' and restart Studio)",
+      };
+    }
+    if (reply.ok !== true || typeof reply.guid !== "string") {
+      return { ok: false, error: reply.error ?? "Studio failed to create the instance" };
+    }
+
+    const guid = reply.guid;
+    this.syncState.event("instanceCreated", `${segments.join("/")} (${className})`);
+
+    // Non-script classes never produce a file; done.
+    if (!this.isScriptClass(className)) {
+      return { ok: true, guid };
+    }
+
+    // The plugin flushes its queues right after creating, so the file usually
+    // exists before its reply arrives. Check first, then wait.
+    const existing = this.fileWriter.getMapping(guid);
+    if (existing) {
+      return {
+        ok: true,
+        guid,
+        filePath: path.relative(this.fileWriter.getBaseDir(), existing.filePath),
+      };
+    }
+
+    const filePath = await new Promise<string | null>((resolve) => {
+      const timer = setTimeout(() => {
+        this.fileAppearWaiters.delete(guid);
+        resolve(null);
+      }, NEW_INSTANCE_TIMEOUT_MS);
+      this.fileAppearWaiters.set(guid, {
+        resolve: (appeared) => resolve(appeared),
+        timer,
+      });
+    });
+
+    if (!filePath) {
+      return {
+        ok: true,
+        guid,
+        error:
+          "Instance was created in Studio, but its file never appeared on disk. Run 'azul status' to check sync.",
+      };
+    }
+
+    return {
+      ok: true,
+      guid,
+      filePath: path.relative(this.fileWriter.getBaseDir(), filePath),
+    };
+  }
+
+  /**
+   * Bookkeeping for every Studio-originated write: stamps sync state and wakes
+   * any `azul new` waiter watching for this guid's file.
+   */
+  private noteStudioWrite(guid: string, absoluteFilePath: string): void {
+    this.syncState.recordStudioToDisk(
+      guid,
+      path.relative(this.fileWriter.getBaseDir(), absoluteFilePath),
+    );
+
+    const waiter = this.fileAppearWaiters.get(guid);
+    if (waiter) {
+      this.fileAppearWaiters.delete(guid);
+      clearTimeout(waiter.timer);
+      waiter.resolve(absoluteFilePath);
+    }
+  }
+
+  /**
    * Handle full snapshot from Studio
    */
   private handleFullSnapshot(data: any[]): void {
@@ -361,6 +847,13 @@ export class SyncDaemon {
 
     // Log statistics
     const stats = this.tree.getStats();
+
+    // The snapshot rewrote disk from Studio: all per-file state starts fresh
+    for (const pending of this.pendingPatchAcks.values()) {
+      clearTimeout(pending.timer);
+    }
+    this.pendingPatchAcks.clear();
+    this.syncState.resetAfterSnapshot(stats.scriptNodes);
 
     this.refreshAgentDocs(stats.scriptNodes);
 
@@ -434,7 +927,10 @@ export class SyncDaemon {
       this.fileWatcher.suppressNextChange(filePath, source);
 
       // Write to filesystem
-      this.fileWriter.writeScript(node);
+      const written = this.fileWriter.writeScript(node);
+      if (written) {
+        this.noteStudioWrite(guid, written);
+      }
 
       // Incrementally update sourcemap entry for this script
       this.sourcemapGenerator.upsertSubtree(
@@ -474,7 +970,10 @@ export class SyncDaemon {
     for (const scriptNode of scriptsToUpdate.values()) {
       const filePath = this.fileWriter.getFilePath(scriptNode);
       this.fileWatcher.suppressNextChange(filePath, scriptNode.source);
-      this.fileWriter.writeScript(scriptNode);
+      const written = this.fileWriter.writeScript(scriptNode);
+      if (written) {
+        this.noteStudioWrite(scriptNode.guid, written);
+      }
     }
 
     const shouldUpdateSourcemap =
@@ -539,6 +1038,12 @@ export class SyncDaemon {
       if (!removed && entry.filePath) {
         this.fileWriter.deleteFilePath(entry.filePath);
       }
+      this.syncState.forget(entry.guid);
+      const pendingAck = this.pendingPatchAcks.get(entry.guid);
+      if (pendingAck) {
+        clearTimeout(pendingAck.timer);
+        this.pendingPatchAcks.delete(entry.guid);
+      }
     }
 
     // Remove subtree from sourcemap
@@ -600,29 +1105,67 @@ export class SyncDaemon {
   private handleFileChange(filePath: string, source: string): void {
     // Find the GUID for this file
     const guid = this.fileWriter.getGuidByPath(filePath);
+    const relPath = path.relative(this.fileWriter.getBaseDir(), filePath);
 
-    if (guid) {
-      log.info(
-        `File changed externally: ${path.relative(this.fileWriter.getBaseDir(), filePath)}`,
+    if (!guid) {
+      log.warn(
+        `No mapping found for file: ${filePath}. New files do not round-trip on their own — use 'azul new <StudioPath> <ClassName>' to create the instance first.`,
       );
-
-      // Same-source anti-echo should be handled in watcher.ts, this is just in case
-      const node = this.tree.getNode(guid);
-      if (node?.source === source) {
-        log.debug(
-          `Skipping Studio patch for unchanged file: ${path.relative(this.fileWriter.getBaseDir(), filePath)}.`,
-        );
-        return;
-      }
-
-      // Update tree
-      this.tree.updateScriptSource(guid, source);
-
-      // Send patch to Studio (WebSocket client)
-      this.ipc.patchScript(guid, source);
-    } else {
-      log.warn(`No mapping found for file: ${filePath}`);
+      this.syncState.event("unmappedFile", relPath);
+      return;
     }
+
+    log.info(`File changed externally: ${relPath}`);
+
+    // Same-source anti-echo should be handled in watcher.ts, this is just in case
+    const node = this.tree.getNode(guid);
+    if (node?.source === source) {
+      log.debug(`Skipping Studio patch for unchanged file: ${relPath}.`);
+      return;
+    }
+
+    // Update tree
+    this.tree.updateScriptSource(guid, source);
+
+    // Send patch to Studio (WebSocket client)
+    const sent = this.ipc.patchScript(guid, source);
+    if (!sent) {
+      // The one job of a sync tool is that disk and Studio agree; when they
+      // can't, say so loudly and remember it for `azul status`.
+      this.syncState.recordPatchFailed(
+        guid,
+        relPath,
+        "Studio is not connected — the disk change was NOT synced",
+      );
+      log.error(
+        `NOT SYNCED: ${relPath} changed on disk but Studio is not connected. ` +
+          `The file will stay divergent until Studio reconnects (which resnapshots FROM Studio, overwriting it) — ` +
+          `use 'azul push' to force it in, or reconnect and re-save.`,
+      );
+      return;
+    }
+
+    // Pending until Studio acks; declared failed (loudly) on timeout. An old
+    // plugin that doesn't ack shows up as a failure rather than silence —
+    // strictly better than not knowing.
+    const existing = this.pendingPatchAcks.get(guid);
+    if (existing) clearTimeout(existing.timer);
+
+    this.syncState.recordPatchSent(guid, relPath);
+    const timer = setTimeout(() => {
+      this.pendingPatchAcks.delete(guid);
+      this.syncState.recordPatchFailed(
+        guid,
+        relPath,
+        `Studio never confirmed the patch (no ack after ${PATCH_ACK_TIMEOUT_MS / 1000}s)`,
+      );
+      log.error(
+        `NOT CONFIRMED: Studio never acknowledged the patch for ${relPath}. ` +
+          `Run 'azul diff ${relPath}' to compare disk and Studio. ` +
+          `If the plugin predates patch acks, run 'azul plugin install' and restart Studio.`,
+      );
+    }, PATCH_ACK_TIMEOUT_MS);
+    this.pendingPatchAcks.set(guid, { filePath: relPath, timer });
   }
 
   /**
@@ -672,9 +1215,23 @@ export class SyncDaemon {
           error: "Daemon is shutting down",
           logs: [],
           duration: 0,
+          transportFailure: true,
         });
       }
       this.pendingExecs.clear();
+      for (const pending of this.pendingPluginRequests.values()) {
+        clearTimeout(pending.timer);
+        pending.resolve(null);
+      }
+      this.pendingPluginRequests.clear();
+      for (const pending of this.pendingPatchAcks.values()) {
+        clearTimeout(pending.timer);
+      }
+      this.pendingPatchAcks.clear();
+      for (const waiter of this.fileAppearWaiters.values()) {
+        clearTimeout(waiter.timer);
+      }
+      this.fileAppearWaiters.clear();
       await this.fileWatcher.stop();
       this.ipc.send({ type: "daemonDisconnect" });
       await new Promise((resolve) => setTimeout(resolve, 50));

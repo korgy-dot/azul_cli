@@ -67,6 +67,8 @@ export interface ExecOptions {
   explicitPort?: number;
   /** Run our own server and wait for Studio instead of requiring a daemon */
   standalone?: boolean;
+  /** Flush both sync directions before running (defined ordering vs live sync) */
+  flush?: boolean;
 }
 
 /** Exit codes: 0 = script succeeded, 1 = script errored, 2 = transport failure (no Studio, timeout, bad input) */
@@ -84,6 +86,20 @@ export class ExecCommand {
     if (this.options.code !== undefined) {
       source = this.options.code;
       chunkName = "azul-exec";
+    } else if (this.options.scriptPath === "-") {
+      // Read the script from stdin: sidesteps shell quoting entirely
+      // (PowerShell mangles quotes in -e; `@'...'@ | azul exec -` does not).
+      try {
+        source = fs.readFileSync(0, "utf8");
+      } catch (error) {
+        log.error(`Failed to read script from stdin: ${error}`);
+        return 2;
+      }
+      if (source.trim().length === 0) {
+        log.error("Nothing arrived on stdin. Pipe a script: echo 'return 1' | azul exec -");
+        return 2;
+      }
+      chunkName = "azul-exec-stdin";
     } else if (this.options.scriptPath) {
       const resolved = path.resolve(this.options.scriptPath);
       if (!fs.existsSync(resolved)) {
@@ -120,6 +136,7 @@ export class ExecCommand {
       args,
       waypoint: this.options.waypoint,
       timeoutMs,
+      flush: this.options.flush === true,
     };
 
     // Always prefer an already-connected daemon: it owns the Studio session,
@@ -340,9 +357,13 @@ export class ExecCommand {
 
   /** Print the result and translate it into an exit code */
   private report(result: ExecResult): number {
+    // A result the script never produced (daemon shut down mid-request) is a
+    // transport failure, not a script error: exit 2, not 1.
+    const failureCode = result.transportFailure ? 2 : 1;
+
     if (this.options.json) {
       console.log(JSON.stringify(result, null, 2));
-      return result.success ? 0 : 1;
+      return result.success ? 0 : failureCode;
     }
 
     for (const entry of result.logs ?? []) {
@@ -360,7 +381,7 @@ export class ExecCommand {
 
     if (!result.success) {
       log.error(`Script failed: ${result.error ?? "unknown error"}`);
-      return 1;
+      return failureCode;
     }
 
     if (result.results && result.results.length > 0) {

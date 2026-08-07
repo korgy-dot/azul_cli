@@ -228,7 +228,9 @@ export class IPCServer {
     this.pingIntervals.clear();
 
     if (this.client) {
-      this.client.close();
+      // terminate() drops the socket immediately; a graceful close() can leave
+      // the handle half-open at process exit, which libuv asserts on.
+      this.client.terminate();
       this.client = null;
     }
     this.wss.close();
