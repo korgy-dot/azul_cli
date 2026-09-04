@@ -69,6 +69,10 @@ export interface ExecOptions {
   standalone?: boolean;
   /** Flush both sync directions before running (defined ordering vs live sync) */
   flush?: boolean;
+  /** Run inside the connected playtest session instead of the edit session */
+  play?: boolean;
+  /** Which playtest VM to run in: "server" (default preference) or "client" */
+  context?: string;
 }
 
 /** Exit codes: 0 = script succeeded, 1 = script errored, 2 = transport failure (no Studio, timeout, bad input) */
@@ -137,7 +141,14 @@ export class ExecCommand {
       waypoint: this.options.waypoint,
       timeoutMs,
       flush: this.options.flush === true,
+      target: this.options.play === true ? "play" : undefined,
+      context: this.options.play === true ? this.options.context : undefined,
     };
+
+    if (this.options.play && this.options.standalone) {
+      log.error("--play requires a running daemon; it cannot be combined with --standalone.");
+      return 2;
+    }
 
     // Always prefer an already-connected daemon: it owns the Studio session,
     // and starting a competing server would fight it for the plugin.

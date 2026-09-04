@@ -51,7 +51,9 @@ export type StudioPayloadMessage =
   | FlushCompleteMessage
   | SourceReportMessage
   | StatusReportMessage
-  | CreateInstanceResultMessage;
+  | CreateInstanceResultMessage
+  | CommitDraftsResultMessage
+  | LogStreamMessage;
 
 export interface BatchMessage {
   type: "batch";
@@ -106,6 +108,27 @@ export interface HandshakeAckMessage {
 
 export interface HandshakeMessageStudio {
   type: "handshakeStudio";
+  /**
+   * Which kind of session is connecting. Absent (old plugins) or "edit" is
+   * the live-sync editing session; "play" is a lightweight connection from a
+   * running playtest (F5 / Run) used for exec, log streaming, and `azul test`.
+   */
+  mode?: "edit" | "play";
+  /** For play sessions: "server" | "client" | "unknown" (best effort) */
+  context?: string;
+}
+
+/**
+ * Console output streamed from a running playtest session (batched).
+ */
+export interface LogStreamMessage {
+  type: "logStream";
+  data: {
+    context?: string;
+    entries: { level: string; message: string }[];
+    /** Entries dropped plugin-side because the batch buffer overflowed */
+    dropped?: number;
+  };
 }
 
 /**
@@ -228,6 +251,24 @@ export interface CreateInstanceResultMessage {
 }
 
 /**
+ * Result of `azul commit`. Committing drafts programmatically is only possible
+ * in Team Create sessions (DraftsService); outside one, `ok` is false with an
+ * explanatory error.
+ */
+export interface CommitDraftsResultMessage {
+  type: "commitDraftsResult";
+  data: {
+    id: string;
+    ok: boolean;
+    /** GetFullName() of every script whose draft was committed */
+    committed: string[];
+    /** Requested names that matched no draft */
+    unmatched?: string[];
+    error?: string;
+  };
+}
+
+/**
  * Messages from Daemon → Studio
  */
 export type DaemonMessage =
@@ -244,7 +285,19 @@ export type DaemonMessage =
   | FlushRequestMessage
   | ReadSourceMessage
   | StatusRequestMessage
-  | CreateInstanceMessage;
+  | CreateInstanceMessage
+  | CommitDraftsMessage;
+
+/**
+ * Ask the plugin to commit uncommitted script drafts (Team Create). With no
+ * `names`, every draft is committed; otherwise only drafts whose GetFullName()
+ * or Name matches an entry.
+ */
+export interface CommitDraftsMessage {
+  type: "commitDrafts";
+  id: string;
+  names?: string[];
+}
 
 /** Ask the plugin to flush its outbound queues now and reply with flushComplete */
 export interface FlushRequestMessage {

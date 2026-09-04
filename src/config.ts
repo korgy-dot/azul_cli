@@ -31,6 +31,13 @@ export interface AzulConfig {
   /** Path where sourcemap.json is written (relative to project root) */
   sourcemapPath: string;
 
+  /**
+   * Pretty-print sourcemap.json. Off by default: indentation inflates a large
+   * sourcemap by 30-50% on every write and slows serialization; tools
+   * (luau-lsp, Rojo) read compact JSON just as well.
+   */
+  prettySourcemap: boolean;
+
   /** File extension for scripts */
   scriptExtension: string;
 
@@ -39,6 +46,19 @@ export interface AzulConfig {
 
   /** Delete unmapped files in syncDir after a new connection/full snapshot */
   deleteOrphansOnConnect: boolean;
+
+  /**
+   * What a reconnect snapshot does when a file on disk changed since the
+   * daemon last wrote it (i.e. the disk copy is newer than Azul's last-known
+   * state — typically edits made while the daemon was down).
+   *
+   * "preserve" (default): keep the disk version, save Studio's version to
+   * .azul/conflicts/ in the project root, and report the conflict loudly.
+   * "overwrite": legacy behavior — Studio wins — but the overwritten disk
+   * content is backed up to .azul/conflicts/ first and the conflict is still
+   * reported. Disk content is never silently destroyed under either policy.
+   */
+  snapshotConflictPolicy: "preserve" | "overwrite";
 
   /** Suffix ModuleScript names with ".module"? */
   suffixModuleScripts: boolean;
@@ -57,6 +77,12 @@ export interface AzulConfig {
    * the working directory, so the default puts them in the project root.
    */
   projectRoot: string;
+
+  /**
+   * Studio dot-path where `azul test` looks for test ModuleScripts
+   * (each returns a function, or a table of named test functions).
+   */
+  testRoot: string;
 }
 
 export const defaultConfig: Readonly<AzulConfig> = {
@@ -65,13 +91,16 @@ export const defaultConfig: Readonly<AzulConfig> = {
   debugMode: false,
   syncDir: "./sync",
   sourcemapPath: "./sourcemap.json",
+  prettySourcemap: false,
   scriptExtension: ".luau",
   fileWatchDebounce: 100,
   deleteOrphansOnConnect: true,
+  snapshotConflictPolicy: "preserve",
   suffixModuleScripts: false,
   checkForUpdates: true,
   generateAgentDocs: true,
   projectRoot: ".",
+  testRoot: "ServerStorage.AzulTests",
 };
 
 export const config: AzulConfig = { ...defaultConfig };
@@ -186,6 +215,10 @@ function sanitizeConfig(input: Record<string, unknown>): Partial<AzulConfig> {
     sanitized.sourcemapPath = input.sourcemapPath;
   }
 
+  if (typeof input.prettySourcemap === "boolean") {
+    sanitized.prettySourcemap = input.prettySourcemap;
+  }
+
   if (isNonEmptyString(input.scriptExtension)) {
     sanitized.scriptExtension = input.scriptExtension;
   }
@@ -196,6 +229,13 @@ function sanitizeConfig(input: Record<string, unknown>): Partial<AzulConfig> {
 
   if (typeof input.deleteOrphansOnConnect === "boolean") {
     sanitized.deleteOrphansOnConnect = input.deleteOrphansOnConnect;
+  }
+
+  if (
+    input.snapshotConflictPolicy === "preserve" ||
+    input.snapshotConflictPolicy === "overwrite"
+  ) {
+    sanitized.snapshotConflictPolicy = input.snapshotConflictPolicy;
   }
 
   if (typeof input.suffixModuleScripts === "boolean") {
@@ -212,6 +252,10 @@ function sanitizeConfig(input: Record<string, unknown>): Partial<AzulConfig> {
 
   if (isNonEmptyString(input.projectRoot)) {
     sanitized.projectRoot = input.projectRoot;
+  }
+
+  if (isNonEmptyString(input.testRoot)) {
+    sanitized.testRoot = input.testRoot.trim();
   }
 
   return sanitized;

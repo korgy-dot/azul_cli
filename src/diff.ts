@@ -33,7 +33,12 @@ const MAX_DIFF_LINES = 200;
  * but the script has an uncommitted draft" (drafts make `.Source` reads stale
  * even when sync is fine).
  *
- * Exit codes: 0 = in sync, 1 = differs (diff printed), 2 = error/no daemon.
+ * Exit codes:
+ *   0 = in sync (disk, editor, and committed .Source all match)
+ *   1 = out of sync (disk differs from the Studio editor — sync problem)
+ *   2 = error (no daemon, target not found or ambiguous, missing source)
+ *   3 = editor synced, committed stale (disk matches the editor but the
+ *       script has an uncommitted draft; exec and running games see old code)
  */
 export class DiffCommand {
   constructor(private readonly options: DiffCommandOptions = {}) {}
@@ -62,9 +67,19 @@ export class DiffCommand {
 
     if (response.status === 404) {
       const body = response.body as { error?: string; candidates?: string[] } | null;
-      log.error(body?.error ?? `No tracked file matches "${this.options.target}"`);
-      for (const candidate of body?.candidates ?? []) {
+      const candidates = body?.candidates ?? [];
+      // "couldn't resolve the target" must never look like a diff verdict:
+      // say so explicitly so a scripted loop can't misread exit 2 as "differs".
+      log.error(
+        `UNRESOLVED (exit 2, not a diff result): ${body?.error ?? `No tracked file matches "${this.options.target}"`}`,
+      );
+      for (const candidate of candidates) {
         log.info(`  - ${candidate}`);
+      }
+      if (candidates.length > 0) {
+        log.info(
+          `  Re-run with one of the paths above, or a unique fragment of it (e.g. 'azul diff ${candidates[0]}').`,
+        );
       }
       return 2;
     }
@@ -134,10 +149,14 @@ export class DiffCommand {
     if (diskMatchesEditor && !diskMatchesCommitted) {
       log.success("  Disk matches the Studio editor (sync is working).");
       if (committed !== null) {
-        log.warn("  But the committed .Source is stale (the draft above). Diff vs committed:");
+        log.warn(
+          "  EDITOR SYNCED, COMMITTED STALE (exit 3): the committed .Source is the draft above. " +
+            "Run 'azul commit' (Team Create) or commit via the Drafts widget. Diff vs committed:",
+        );
         this.printDiff(committed, disk!, "committed", "disk");
       }
-      return 1;
+      // Distinct from exit 1: sync is fine, only the draft is in the way.
+      return 3;
     }
 
     if (editor !== null && disk !== null) {
@@ -145,7 +164,7 @@ export class DiffCommand {
       this.printDiff(editor, disk, "studio", "disk");
       log.info(
         "  To push the disk version into Studio: azul push -s <file> -d <StudioPath>. " +
-          "To pull Studio's version to disk: reconnect (a snapshot rewrites disk from Studio).",
+          "To pull Studio's version to disk: save the script in Studio (or delete the disk file and reconnect).",
       );
       return 1;
     }
@@ -157,11 +176,13 @@ export class DiffCommand {
   private exitCodeFor(result: DiffResponse): number {
     const disk = result.diskSource;
     if (result.studio) {
-      const inSync =
-        disk !== null &&
-        disk === result.studio.editorSource &&
-        disk === result.studio.committedSource;
-      return inSync ? 0 : 1;
+      const matchesEditor =
+        disk !== null && disk === result.studio.editorSource;
+      const matchesCommitted =
+        disk !== null && disk === result.studio.committedSource;
+      if (matchesEditor && matchesCommitted) return 0;
+      if (matchesEditor) return 3; // synced, but the committed .Source is a stale draft
+      return 1;
     }
     if (!result.studioConnected && result.daemonSource !== null && disk !== null) {
       return result.daemonSource === disk ? 0 : 1;

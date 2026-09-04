@@ -227,8 +227,16 @@ function ScriptRunner.run(source: string, chunkName: string?, args: any?): ExecR
 		function(err) return `{tostring(err)}\n{debug.traceback("", 2)}` end
 	)
 
-	logConnection:Disconnect()
 	local duration = os.clock() - startClock
+
+	-- MessageOut delivers print/warn output on later resumption points (deferred
+	-- signal semantics). Disconnecting immediately after the chunk returns drops
+	-- everything it printed at the end of its run — yield a couple of frames so
+	-- the queued messages land in `logs` before capture stops.
+	task.wait()
+	task.wait()
+
+	logConnection:Disconnect()
 
 	if not ok then
 		return {

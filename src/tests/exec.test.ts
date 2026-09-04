@@ -10,7 +10,7 @@ import net from "node:net";
 
 import { SyncDaemon } from "../index.js";
 import { ExecCommand } from "../exec.js";
-import { findDaemon } from "../daemonRegistry.js";
+import { findDaemon, readLiveDaemonRecords } from "../daemonRegistry.js";
 import { config } from "../config.js";
 
 /** Reserve an ephemeral port, then release it for the daemon to bind */
@@ -362,12 +362,23 @@ test("daemon deregisters itself on shutdown", async () => {
     config.projectRoot = tmp;
     config.port = 0;
 
+    // Assert on this project's record specifically: findDaemon() falls back
+    // to "the sole running daemon anywhere", which races with daemons started
+    // by concurrently running test files.
+    const hasOwnRecord = () =>
+      readLiveDaemonRecords().some(
+        (record) =>
+          path.resolve(record.projectRoot).toLowerCase() ===
+          path.resolve(tmp).toLowerCase(),
+      );
+
     const daemon = new SyncDaemon();
     await waitForListening(daemon);
-    assert.ok(findDaemon(tmp), "registered while running");
+    assert.ok(hasOwnRecord(), "registered while running");
+    assert.ok(findDaemon(tmp), "discoverable while running");
 
     await daemon.stop();
-    assert.strictEqual(findDaemon(tmp), null, "record removed on shutdown");
+    assert.strictEqual(hasOwnRecord(), false, "record removed on shutdown");
   } finally {
     config.syncDir = prevSyncDir;
     config.sourcemapPath = prevSourcemapPath;

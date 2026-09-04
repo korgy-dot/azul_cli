@@ -5,7 +5,13 @@ import type { StudioMessage, DaemonMessage } from "./messages.js";
 import type { SnapshotRequestOptions } from "./messages.js";
 import type { Server as HttpServer } from "http";
 
-export type MessageHandler = (message: StudioMessage) => void;
+/** Which session a message came from. "pending" = socket that has not handshaken yet. */
+export type MessageSource = "edit" | "play" | "pending";
+
+export type MessageHandler = (
+  message: StudioMessage,
+  source: MessageSource,
+) => void;
 
 interface IPCServerOptions {
   requestSnapshotOnConnect?: boolean;
@@ -13,10 +19,21 @@ interface IPCServerOptions {
 
 export class IPCServer {
   private wss: WebSocketServer;
+  /** The live-sync editing session (at most one) */
   private client: WebSocket | null = null;
+  /**
+   * Running playtest sessions keyed by VM context ("server", "client",
+   * "unknown"). An F5 playtest runs separate client and server VMs, and the
+   * plugin copy in each connects independently — both stay live so the CLI
+   * can execute code and read logs on either side.
+   */
+  private playClients = new Map<string, WebSocket>();
   private messageHandler: MessageHandler | null = null;
   private connectionHandler: (() => void) | null = null;
   private handshakeHandler: (() => void) | null = null;
+  private playConnectionHandler:
+    | ((connected: boolean, context: string) => void)
+    | null = null;
   private requestSnapshotOnConnect: boolean;
   private pingIntervals = new Map<WebSocket, NodeJS.Timeout>();
   private handshakeComplete = false;
@@ -48,17 +65,57 @@ export class IPCServer {
       log.info("Studio client connected");
       log.info("Waiting for Studio messages...");
 
-      // Disconnect previous client if exists
-      if (this.client) {
-        log.warn("Disconnecting previous client");
-        this.client.close();
-      }
+      // Role assignment. A lone connection is adopted as the edit client
+      // immediately (matching pre-play-channel behavior, which handshake-less
+      // clients rely on); its handshake can still reassign it to the play
+      // slot. When an edit client already exists, a NEW socket stays pending
+      // until its handshake says which slot it wants — so a playtest starting
+      // never kicks the edit session off.
+      let role: MessageSource = "pending";
+      let playContext = "unknown";
 
-      this.client = ws;
-      this.handshakeComplete = false;
+      const adoptAsEdit = (): void => {
+        if (this.client && this.client !== ws) {
+          log.warn("Disconnecting previous client");
+          this.client.close();
+        }
+        role = "edit";
+        this.client = ws;
+        this.handshakeComplete = false;
 
-      if (this.connectionHandler) {
-        this.connectionHandler();
+        if (this.connectionHandler) {
+          this.connectionHandler();
+        }
+
+        if (this.requestSnapshotOnConnect) {
+          setTimeout(() => {
+            if (this.client === ws) {
+              this.send({ type: "requestSnapshot" });
+            }
+          }, 100);
+        }
+      };
+
+      const adoptAsPlay = (context: string): void => {
+        if (this.client === ws) {
+          // Was tentatively adopted as edit; hand the slot back
+          this.client = null;
+          this.handshakeComplete = false;
+        }
+        const existing = this.playClients.get(context);
+        if (existing && existing !== ws) {
+          log.warn(`Disconnecting previous play session (${context})`);
+          existing.close();
+        }
+        role = "play";
+        playContext = context;
+        this.playClients.set(context, ws);
+        log.info(`Playtest session connected (${context})`);
+        this.playConnectionHandler?.(true, context);
+      };
+
+      if (!this.client) {
+        adoptAsEdit();
       }
 
       ws.on("message", (data) => {
@@ -67,18 +124,37 @@ export class IPCServer {
           log.debug(`Received: ${message.type}`);
 
           if (message.type === "handshakeStudio") {
-            if (!this.handshakeComplete) {
-              this.handshakeComplete = true;
-              if (this.handshakeHandler) {
-                this.handshakeHandler();
+            if (message.mode === "play") {
+              if (role !== "play") {
+                adoptAsPlay(
+                  typeof message.context === "string" && message.context.length > 0
+                    ? message.context
+                    : "unknown",
+                );
+              }
+            } else {
+              if (role !== "edit") {
+                adoptAsEdit();
+              }
+              if (!this.handshakeComplete) {
+                this.handshakeComplete = true;
+                if (this.handshakeHandler) {
+                  this.handshakeHandler();
+                }
               }
             }
-            this.send({ type: "handshakeAck" });
+            this.sendTo(ws, { type: "handshakeAck" });
             return;
           }
 
+          // A pending socket that skips the handshake claims the edit slot,
+          // matching the legacy "new connection wins" behavior.
+          if (role === "pending") {
+            adoptAsEdit();
+          }
+
           if (this.messageHandler) {
-            this.messageHandler(message);
+            this.messageHandler(message, role);
           }
         } catch (error) {
           log.error("Failed to parse message:", error);
@@ -93,9 +169,18 @@ export class IPCServer {
           this.pingIntervals.delete(ws);
         }
 
-        log.info("Studio client disconnected");
-        this.client = null;
-        this.handshakeComplete = false;
+        if (role === "play" && this.playClients.get(playContext) === ws) {
+          log.info(`Playtest session disconnected (${playContext})`);
+          this.playClients.delete(playContext);
+          this.playConnectionHandler?.(false, playContext);
+          return;
+        }
+
+        if (this.client === ws) {
+          log.info("Studio client disconnected");
+          this.client = null;
+          this.handshakeComplete = false;
+        }
       });
 
       ws.on("error", (error) => {
@@ -109,7 +194,11 @@ export class IPCServer {
 
       // Send ping every 30 seconds
       const pingInterval = setInterval(() => {
-        if (this.client === ws && ws.readyState === WebSocket.OPEN) {
+        const tracked =
+          this.client === ws ||
+          this.playClients.get(playContext) === ws ||
+          role === "pending";
+        if (tracked && ws.readyState === WebSocket.OPEN) {
           ws.ping();
         } else {
           clearInterval(pingInterval);
@@ -117,15 +206,6 @@ export class IPCServer {
         }
       }, 30000);
       this.pingIntervals.set(ws, pingInterval);
-
-      // Request initial snapshot after a brief delay
-      if (this.requestSnapshotOnConnect) {
-        setTimeout(() => {
-          if (this.client === ws) {
-            this.send({ type: "requestSnapshot" });
-          }
-        }, 100);
-      }
     });
 
     this.wss.on("listening", () => {
@@ -161,6 +241,25 @@ export class IPCServer {
     }
   }
 
+  /** Register a handler fired when a playtest session connects/disconnects */
+  public onPlayConnection(
+    handler: (connected: boolean, context: string) => void,
+  ): void {
+    this.playConnectionHandler = handler;
+  }
+
+  private sendTo(ws: WebSocket, message: DaemonMessage): boolean {
+    if (ws.readyState !== WebSocket.OPEN) return false;
+    try {
+      ws.send(JSON.stringify(message));
+      log.debug(`Sent: ${message.type}`);
+      return true;
+    } catch (error) {
+      log.error("Failed to send message:", error);
+      return false;
+    }
+  }
+
   /**
    * Send a message to the connected Studio client
    */
@@ -169,15 +268,39 @@ export class IPCServer {
       log.warn("Cannot send message: no connected client");
       return false;
     }
+    return this.sendTo(this.client, message);
+  }
 
-    try {
-      this.client.send(JSON.stringify(message));
-      log.debug(`Sent: ${message.type}`);
-      return true;
-    } catch (error) {
-      log.error("Failed to send message:", error);
+  /**
+   * Send a message to a connected playtest session. With no context, prefers
+   * the server VM (game logic lives there), then any connected session.
+   */
+  public sendToPlay(message: DaemonMessage, context?: string): boolean {
+    const ws = this.resolvePlayClient(context);
+    if (!ws) {
+      log.warn(
+        `Cannot send message: no connected playtest session${context ? ` for context "${context}"` : ""}`,
+      );
       return false;
     }
+    return this.sendTo(ws, message);
+  }
+
+  private resolvePlayClient(context?: string): WebSocket | null {
+    const isOpen = (ws: WebSocket | undefined): ws is WebSocket =>
+      ws !== undefined && ws.readyState === WebSocket.OPEN;
+
+    if (context) {
+      const ws = this.playClients.get(context);
+      return isOpen(ws) ? ws : null;
+    }
+
+    const server = this.playClients.get("server");
+    if (isOpen(server)) return server;
+    for (const ws of this.playClients.values()) {
+      if (isOpen(ws)) return ws;
+    }
+    return null;
   }
 
   /**
@@ -218,6 +341,18 @@ export class IPCServer {
     return this.client !== null && this.client.readyState === WebSocket.OPEN;
   }
 
+  /** Whether a running playtest session is connected (optionally per context) */
+  public isPlayConnected(context?: string): boolean {
+    return this.resolvePlayClient(context) !== null;
+  }
+
+  /** Contexts of currently connected playtest sessions (e.g. ["server","client"]) */
+  public getPlayContexts(): string[] {
+    return [...this.playClients.entries()]
+      .filter(([, ws]) => ws.readyState === WebSocket.OPEN)
+      .map(([context]) => context);
+  }
+
   /**
    * Close the server
    */
@@ -233,6 +368,10 @@ export class IPCServer {
       this.client.terminate();
       this.client = null;
     }
+    for (const ws of this.playClients.values()) {
+      ws.terminate();
+    }
+    this.playClients.clear();
     this.wss.close();
     log.info("WebSocket server closed.");
   }

@@ -3,6 +3,7 @@ import * as path from "path";
 import { TreeNode } from "./treeManager.js";
 import { config } from "../config.js";
 import { log } from "../util/log.js";
+import { SyncManifest, hashContent } from "./manifest.js";
 
 /**
  * Mapping of GUID to file path
@@ -13,6 +14,26 @@ export interface FileMapping {
   className: string;
 }
 
+/** What to do when a snapshot wants to overwrite a file that changed on disk */
+export type SnapshotConflictPolicy = "preserve" | "overwrite";
+
+export interface SnapshotWriteOptions {
+  conflictPolicy: SnapshotConflictPolicy;
+  /** Directory (outside the sync dir) where the losing version is saved */
+  conflictDir: string;
+}
+
+export interface SnapshotConflict {
+  /** Absolute path of the conflicted file in the sync directory */
+  filePath: string;
+  /** Path relative to the sync directory */
+  relPath: string;
+  /** Where the losing side's content was saved, null if that write failed */
+  quarantinePath: string | null;
+  /** "preserved-disk": disk kept, Studio version quarantined. "overwrote-disk": Studio won, disk version backed up. */
+  resolution: "preserved-disk" | "overwrote-disk";
+}
+
 /**
  * Handles writing the virtual tree to the filesystem
  */
@@ -20,16 +41,26 @@ export class FileWriter {
   private baseDir: string;
   private fileMappings: Map<string, FileMapping> = new Map();
   private pathToGuid: Map<string, string> = new Map(); // Reverse index for O(1) path lookups
+  /** Persisted record of what was last written per file, for conflict detection across restarts */
+  private manifest: SyncManifest;
 
   constructor(baseDir: string = config.syncDir) {
     this.baseDir = path.resolve(baseDir);
     this.ensureDirectory(this.baseDir);
+    this.manifest = new SyncManifest(this.baseDir);
   }
 
   /**
-   * Write all script nodes to the filesystem
+   * Write all script nodes to the filesystem.
+   *
+   * When `snapshot` options are given, files whose on-disk content changed
+   * since the daemon last wrote them are treated as conflicts instead of being
+   * silently overwritten; the returned list is every conflict encountered.
    */
-  public writeTree(nodes: Map<string, TreeNode>): void {
+  public writeTree(
+    nodes: Map<string, TreeNode>,
+    snapshot?: SnapshotWriteOptions,
+  ): SnapshotConflict[] {
     log.info("Writing tree to filesystem...");
 
     // Clear existing mappings
@@ -44,15 +75,21 @@ export class FileWriter {
       }
     }
 
-    this.writeBatch(scriptNodes);
+    const conflicts = this.writeBatch(scriptNodes, snapshot);
 
     log.success(`Wrote ${this.fileMappings.size} scripts to filesystem`);
+    return conflicts;
   }
 
   /**
    * Write multiple scripts in a batch for improved I/O efficiency
    */
-  public writeBatch(nodes: TreeNode[]): void {
+  public writeBatch(
+    nodes: TreeNode[],
+    snapshot?: SnapshotWriteOptions,
+  ): SnapshotConflict[] {
+    const conflicts: SnapshotConflict[] = [];
+
     // Pre-compute all file paths and collect writes
     const writes: { node: TreeNode; filePath: string; dirPath: string }[] = [];
     const dirsToCreate = new Set<string>();
@@ -83,20 +120,135 @@ export class FileWriter {
 
     for (const { node, filePath } of writes) {
       try {
-        fs.writeFileSync(filePath, node.source!, "utf-8");
+        const incoming = node.source!;
+        const recordMapping = (): void => {
+          this.fileMappings.set(node.guid, {
+            guid: node.guid,
+            filePath: filePath,
+            className: node.className,
+          });
+          this.pathToGuid.set(path.resolve(filePath), node.guid);
+        };
 
-        this.fileMappings.set(node.guid, {
-          guid: node.guid,
-          filePath: filePath,
-          className: node.className,
-        });
-        this.pathToGuid.set(path.resolve(filePath), node.guid);
+        if (snapshot) {
+          let existing: string | null = null;
+          try {
+            existing = fs.readFileSync(filePath, "utf-8");
+          } catch {
+            existing = null;
+          }
+
+          if (existing !== null && existing === incoming) {
+            // Identical content: nothing to write, just keep the books current
+            recordMapping();
+            this.manifest.recordWrite(filePath, incoming);
+            continue;
+          }
+
+          if (existing !== null) {
+            const lastWritten = this.manifest.getHash(filePath);
+            const diskHash = hashContent(existing);
+
+            if (lastWritten !== diskHash) {
+              // Disk moved since the daemon last wrote this file (or we have
+              // no record of ever writing it): this is a conflict, and a sync
+              // tool must never pick a winner silently.
+              const relPath = this.getRelativePath(filePath);
+
+              if (snapshot.conflictPolicy === "overwrite") {
+                const backupPath = this.writeConflictCopy(
+                  snapshot.conflictDir,
+                  relPath,
+                  existing,
+                );
+                fs.writeFileSync(filePath, incoming, "utf-8");
+                this.manifest.recordWrite(filePath, incoming);
+                recordMapping();
+                conflicts.push({
+                  filePath,
+                  relPath,
+                  quarantinePath: backupPath,
+                  resolution: "overwrote-disk",
+                });
+              } else {
+                // Keep disk; quarantine Studio's version. The manifest keeps
+                // its old record so the file stays flagged until resolved.
+                const quarantinePath = this.writeConflictCopy(
+                  snapshot.conflictDir,
+                  relPath,
+                  incoming,
+                );
+                recordMapping();
+                conflicts.push({
+                  filePath,
+                  relPath,
+                  quarantinePath,
+                  resolution: "preserved-disk",
+                });
+              }
+              continue;
+            }
+          }
+        }
+
+        fs.writeFileSync(filePath, incoming, "utf-8");
+        this.manifest.recordWrite(filePath, incoming);
+        recordMapping();
 
         log.script(this.getRelativePath(filePath), "updated");
       } catch (error) {
         log.error(`Failed to write script ${filePath}:`, error);
       }
     }
+
+    return conflicts;
+  }
+
+  /**
+   * Save the losing side of a snapshot conflict under conflictDir, mirroring
+   * the file's sync-dir-relative path. Returns null if the copy failed.
+   */
+  private writeConflictCopy(
+    conflictDir: string,
+    relPath: string,
+    content: string,
+  ): string | null {
+    try {
+      const target = path.join(conflictDir, relPath);
+      this.ensureDirectory(path.dirname(target));
+      fs.writeFileSync(target, content, "utf-8");
+      return target;
+    } catch (error) {
+      log.error(`Failed to save conflict copy for ${relPath}:`, error);
+      return null;
+    }
+  }
+
+  /**
+   * A disk→Studio patch was confirmed: the file's current content is now the
+   * shared truth, so remember it as "last written" for conflict detection.
+   */
+  public recordSyncedContent(guid: string, source: string): void {
+    const mapping = this.fileMappings.get(guid);
+    if (mapping) {
+      this.manifest.recordWrite(mapping.filePath, source);
+    }
+  }
+
+  /** Whether the manifest says we last wrote exactly this content to this path */
+  public wasLastWrittenContent(filePath: string, content: string): boolean {
+    const recorded = this.manifest.getHash(filePath);
+    return recorded !== undefined && recorded === hashContent(content);
+  }
+
+  /** Forget a path in the manifest (used when orphan cleanup removes a file) */
+  public forgetManifestEntry(filePath: string): void {
+    this.manifest.recordDelete(filePath);
+  }
+
+  /** Persist any pending manifest changes (call on daemon shutdown) */
+  public flushManifest(): void {
+    this.manifest.flush();
   }
 
   /**
@@ -132,6 +284,7 @@ export class FileWriter {
     // Write file
     try {
       fs.writeFileSync(filePath, node.source, "utf-8");
+      this.manifest.recordWrite(filePath, node.source);
 
       // If the target path changed for this guid, remove the old file to avoid stale copies
       if (
@@ -142,6 +295,7 @@ export class FileWriter {
       ) {
         fs.unlinkSync(previousPath);
         this.pathToGuid.delete(path.resolve(previousPath));
+        this.manifest.recordDelete(previousPath);
         this.cleanupParentsIfEmpty(path.dirname(previousPath));
       }
 
@@ -230,7 +384,7 @@ export class FileWriter {
     const normalizedDesiredPath = path.resolve(desiredPath);
 
     // Check for collisions in both the persistent mappings and the batch collision map
-    const existingGuid = this.findGuidByFilePath(desiredPath);
+    const existingGuid = this.pathToGuid.get(normalizedDesiredPath);
     const batchGuid = batchCollisionMap?.get(normalizedDesiredPath);
     const collision = existingGuid || batchGuid;
 
@@ -367,6 +521,7 @@ export class FileWriter {
       fs.unlinkSync(normalized);
       log.script(this.getRelativePath(normalized), "deleted");
     }
+    this.manifest.recordDelete(normalized);
 
     const guid = this.pathToGuid.get(normalized);
     if (guid) {
@@ -375,19 +530,6 @@ export class FileWriter {
     }
 
     return true;
-  }
-
-  /**
-   * Find the GUID that currently owns a file path, if any
-   */
-  private findGuidByFilePath(filePath: string): string | undefined {
-    const normalized = path.resolve(filePath);
-    for (const [guid, mapping] of this.fileMappings) {
-      if (path.resolve(mapping.filePath) === normalized) {
-        return guid;
-      }
-    }
-    return undefined;
   }
 
   /**

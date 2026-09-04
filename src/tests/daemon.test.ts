@@ -28,7 +28,8 @@ test("fullSnapshot writes scripts, generates sourcemap, and removes orphans", as
     config.projectRoot = tmp;
     config.deleteOrphansOnConnect = true;
 
-    // Create an orphan file that should be removed on snapshot
+    // A file Azul never wrote: cleanup must NOT delete it (it may be the only
+    // copy of someone's work), only report it.
     const orphanDir = path.join(tmp, "extra");
     fs.mkdirSync(orphanDir, { recursive: true });
     const orphanPath = path.join(orphanDir, "orphan.luau");
@@ -77,8 +78,29 @@ test("fullSnapshot writes scripts, generates sourcemap, and removes orphans", as
     const sourcemap = JSON.parse(fs.readFileSync(config.sourcemapPath, "utf8"));
     assert.strictEqual(sourcemap.name, "Game");
 
-    // Orphan file should have been removed
-    assert.strictEqual(fs.existsSync(orphanPath), false, "orphan file removed");
+    // A file Azul never wrote is preserved, not deleted
+    assert.strictEqual(
+      fs.existsSync(orphanPath),
+      true,
+      "unknown file was preserved by orphan cleanup",
+    );
+
+    // A file Azul DID write, missing from the next snapshot, is a true orphan
+    // (its content is in Studio's history) and is removed.
+    (daemon as any).handleStudioMessage({
+      type: "fullSnapshot",
+      data: instances.filter((instance) => instance.guid !== "s1"),
+    });
+    assert.strictEqual(
+      fs.existsSync(expectedFile),
+      false,
+      "azul-written file absent from the new snapshot was removed",
+    );
+    assert.strictEqual(
+      fs.existsSync(orphanPath),
+      true,
+      "unknown file still preserved after second snapshot",
+    );
 
     // Syncing a session should leave agent docs describing the project
     const azulDoc = path.join(tmp, "AZUL.md");
@@ -305,6 +327,9 @@ test("deleted removes files and updates sourcemap", async () => {
 
     // File should be removed
     assert.strictEqual(fs.existsSync(filePath), false, "file was deleted");
+
+    // Sourcemap writes are coalesced; force the pending write out before reading
+    (daemon as any).sourcemapGenerator.flush();
 
     // Sourcemap should also be pruned for the deleted node/path
     const sourcemapRaw = fs.readFileSync(config.sourcemapPath, "utf8");

@@ -8,8 +8,27 @@
 
 local RunService = game:GetService("RunService")
 
--- Prevent from running if the game is being Playtested
-if RunService:IsRunning() then return end
+-- Inside a playtest (F5 Play / toolbar Run), skip live sync entirely and run
+-- the lightweight play-session bridge instead: it connects to the daemon on a
+-- separate channel for `azul exec --play`, `azul test`, and `azul logs`.
+if RunService:IsRunning() then
+	local ok, err = pcall(function()
+		-- Load the user's saved settings into the shared config table first:
+		-- a custom daemon port lives in the persisted WS_URL setting, and
+		-- without this the bridge would always dial the default port.
+		local PlayConfig = require("./Config")
+		local PlayEnums = require("./Enums")
+		local PlaySettingsStore = require("./SettingsStore")
+		PlaySettingsStore.new(plugin, PlayConfig, PlayEnums.scope, {
+			defaultScope = PlayEnums.scope.GLOBAL,
+		})
+
+		local PlaySession = require("./PlaySession")
+		PlaySession.start(plugin)
+	end)
+	if not ok then warn("[Azul]: Play session bridge failed to start:", err) end
+	return
+end
 
 local pluginParent = script.Parent
 if not pluginParent then return end

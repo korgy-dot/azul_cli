@@ -25,7 +25,7 @@ const BLOCK_START = "<!-- azul:generated:start -->";
 const BLOCK_END = "<!-- azul:generated:end -->";
 
 /** Bumped when the generated block changes, so stale docs are refreshed */
-const DOC_VERSION = 3;
+const DOC_VERSION = 8;
 
 export interface AgentDocsResult {
   azulMdChanged: boolean;
@@ -109,11 +109,21 @@ on what you're touching:
   Folders, and one Undo reverses the creation.
 - **A file looks out of sync, or you need to verify what Studio actually
   has?** Run \`azul diff <file>\` (a bare script name like
-  \`azul diff StatsSystem\` works too). It compares disk against both the
-  Studio editor text and the committed \`.Source\`, and tells you whether the
-  difference is a sync failure or an uncommitted draft. Exit code \`0\` means
-  in sync, \`1\` means it differs.
-- **Confirmed divergent (\`azul diff\` exits 1 and it's not a draft)?** Use
+  \`azul diff StatsSystem\` works too; if the name is ambiguous, a path
+  fragment like \`azul diff Deliveries/StatsSystem\` disambiguates). It
+  compares disk against both the Studio editor text and the committed
+  \`.Source\`. Exit codes: \`0\` fully in sync, \`1\` disk differs from the
+  editor (real sync problem), \`3\` disk matches the editor but the committed
+  \`.Source\` is a stale draft (fix with \`azul commit\`, not a push), \`2\`
+  the target could not be resolved or compared (not a diff verdict).
+- **Uncommitted drafts blocking exec/the running game?** \`azul commit\`
+  commits Studio drafts from the CLI (Team Create only) — but **do not run it
+  unprompted**. Drafts are the human's review checkpoint: committing makes
+  their in-progress edits live for the running game and other collaborators.
+  Report the stale drafts (\`azul status\` lists them, \`azul diff\` exits 3)
+  and ask before committing; only run \`azul commit\` when the user explicitly
+  asks for it.
+- **Confirmed divergent (\`azul diff\` exits 1)?** Use
   \`azul push -s <file> -d <StudioPath>\` to force that one file's on-disk
   content into Studio. Reach for \`build\`/\`push\` only as this kind of
   explicit, occasional correction, never as the normal way to apply an edit.
@@ -174,6 +184,53 @@ What to expect back:
   hasn't actually run yet. Nothing short of ending the Studio session clears
   that cache; reconnecting Azul or resyncing files does not touch it.
 
+## Automated testing & playtests
+
+Tests live at a defined spot: \`ServerStorage.AzulTests\` (configurable via
+\`testRoot\`). Each ModuleScript there returns either a single function or a
+table of named test functions; a test fails by throwing (\`assert\`/\`error\`).
+Create them like any other script (\`azul new ServerStorage.AzulTests.MySpec\`,
+then edit the file on disk).
+
+- \`azul test\` runs them in **edit mode** — fine for pure logic, but no
+  running game and no player.
+- \`azul test --wait\` blocks until a **playtest session** connects, then runs
+  the tests inside it — game scripts are live, and in Play mode the user's
+  player is present. You cannot start a playtest programmatically (Studio has
+  no API for it): ask the user to press Play/Run, then run \`azul test --wait\`
+  so the run happens automatically when they do.
+- \`azul exec --play\` runs arbitrary Luau inside the playtest (inspect state,
+  drive scenarios around the live player). \`azul logs --follow\` tails the
+  playtest's console output.
+- **Server AND client VMs**: an F5 playtest runs both, and each connects to
+  the daemon separately (\`azul status\` lists which are attached). By default
+  \`exec --play\`/\`test\` run on the **server**; pass \`--context client\` to
+  run in the client VM (LocalPlayer, PlayerGui, camera live there). Log
+  entries are tagged by VM; \`azul logs --context client\` filters. If a
+  context you need is missing, its plugin copy didn't connect — check the
+  playtest Output for the bridge message.
+- The playtest connection is separate from the sync session; a playtest
+  starting or stopping never disturbs file sync, and nothing that happens in
+  a playtest is written to disk.
+
+## Visual feedback (screenshots)
+
+\`azul shot\` captures the Roblox Studio window to a PNG and prints the path —
+**read that file to see what the engine actually renders** (lighting, UI,
+placement). It is an OS-level capture, so it works in edit mode and during
+playtests alike. Use it to verify visual changes instead of asking the user
+to describe the screen.
+
+- \`azul shot\` — capture whatever Studio currently shows (in a playtest:
+  the live game with the player).
+- \`azul shot --target Workspace.House\` — frame that Model/BasePart
+  (bounding-box fit), capture, and restore the camera. \`--angle\`
+  iso|front|back|left|right|top; comma-separate multiple targets to batch:
+  \`azul shot --target Workspace.House,Workspace.Barn --angle front\`.
+- Output defaults to \`.azul/shots/\`; \`-o file.png\` overrides.
+- \`--target\` needs the daemon + edit session (it drives the camera through
+  exec). A plain \`azul shot\` needs only Studio to be open.
+
 ## Other commands
 
 | Command | Use |
@@ -181,9 +238,13 @@ What to expect back:
 | \`azul\` | Start the sync daemon (run this first; everything else needs it) |
 | \`azul status\` | Sync health: daemon/Studio state, per-direction last-sync times, in-flight and failed patches, uncommitted drafts. \`--json\` for machine-readable output |
 | \`azul sync --wait\` | Barrier: flush both sync directions and return once disk and Studio agree (exit \`0\`) — use before an \`exec\` that reads/writes script source, or before asserting a change landed |
-| \`azul diff <file>\` | Compare a file on disk with the script's live source in Studio (editor and committed); detects drafts. Exit \`0\` in sync, \`1\` differs |
+| \`azul diff <file>\` | Compare a file on disk with the script's live source in Studio (editor and committed). Exit \`0\` in sync, \`1\` differs, \`2\` unresolved/error, \`3\` editor synced but committed \`.Source\` stale (draft) |
+| \`azul commit [name...]\` | Commit uncommitted Studio script drafts (Team Create; all drafts when no names given). **Only on explicit user request** — drafts are reviewed by a human before going live |
 | \`azul new <StudioPath> [ClassName]\` | Create an instance in Studio and wait for its file to appear on disk (default class: ModuleScript) |
-| \`azul exec\` | Run Luau in Studio (\`azul exec -\` reads the script from stdin — use this instead of \`-e\` when shell quoting bites; \`--flush\` runs the sync barrier first) |
+| \`azul exec\` | Run Luau in Studio (\`azul exec -\` reads the script from stdin — use this instead of \`-e\` when shell quoting bites; \`--flush\` runs the sync barrier first; \`--play\` targets a running playtest) |
+| \`azul test [--wait]\` | Run the project's test ModuleScripts (default root: \`ServerStorage.AzulTests\`). With \`--wait\`, blocks until a playtest connects and runs inside it. Exit \`0\` all passed, \`1\` failures, \`2\` error/no tests |
+| \`azul logs [--follow]\` | Print (or tail) console output streamed from a running playtest session |
+| \`azul shot [--target <path>]\` | Screenshot the Studio window to a PNG (edit mode or playtest); \`--target\` auto-frames a Model first. Read the PNG to verify visuals |
 | \`azul build\` | Push the whole local project into Studio |
 | \`azul push -s <path> -d <StudioPath>\` | Push one file or directory to a Studio path (also the supported way to force-resync a single out-of-sync file) |
 | \`azul pack\` | Serialize instance properties into \`sourcemap.json\` |
@@ -203,9 +264,10 @@ What to expect back:
   \`exec\` script reading \`.Source\` — and the running game — sees the
   **committed** version. So "\`exec\` shows old code" does not mean sync
   failed. \`azul status\` lists scripts with uncommitted drafts, and
-  \`azul diff <file>\` says explicitly whether a difference is a draft or a
-  real sync failure. Committing the draft (Studio's Drafts widget) resolves
-  it.
+  \`azul diff <file>\` exits \`3\` when the only difference is a stale draft.
+  When you hit this state, surface it and stop — do not \`azul commit\` on
+  your own initiative (see "Which path do I use?" above); the human decides
+  when drafts go live.
 - **Sync failures are loud now — trust the tooling, not vibes.** Every
   disk→Studio patch must be acknowledged by Studio; a patch that fails or
   goes unacknowledged shows up in \`azul status\` as a FAILED file and in the
@@ -228,10 +290,16 @@ What to expect back:
   project to it. Match the launch command exactly, or check \`azul status\`
   first.
 - **"Reconnecting" only resends the file/instance snapshot** — the daemon
-  rewrites disk files from Studio's current DataModel and vice versa. It does
-  **not** restart the Studio session or clear its Luau VM state (see the
+  reconciles disk files with Studio's current DataModel. It does **not**
+  restart the Studio session or clear its Luau VM state (see the
   \`require()\` caching note above). A clean VM means actually closing and
   reopening the place in Studio, not just letting Azul resync.
+- **Reconnect snapshots are conflict-aware.** A file edited on disk while the
+  daemon was down is NOT silently overwritten: by default the disk version is
+  kept and Studio's copy is saved to \`.azul/conflicts/\`. \`azul status\`
+  lists unresolved conflicts and \`azul sync --wait\` exits \`1\` while any
+  exist. Resolve by saving the file (disk wins, syncs to Studio) or copying
+  the quarantined file back (Studio wins).
 - **\`build\` and \`push\` overwrite Studio.** They are not the normal path;
   live sync is. Do not reach for them to apply an ordinary code edit — use
   them only for the cases described in "Which path do I use?" above.

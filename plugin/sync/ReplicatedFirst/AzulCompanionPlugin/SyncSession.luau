@@ -218,11 +218,19 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 		if #messages == 0 then return end
 
 		if self.batchingEnabled and #messages > 1 then
-			if #messages > 200 then
-				self:debugPrint(`Too many messages ({#messages}) in batch, sending full snapshot instead.`)
-				self:reloadSourcemap()
-			else
-				sendMessage("batch", { messages = messages })
+			-- Chunk large flushes instead of falling back to a full snapshot:
+			-- resending the entire DataModel per flush window made big model
+			-- imports crawl (and hammered the daemon with redundant snapshots).
+			local CHUNK_SIZE = 200
+			for startIndex = 1, #messages, CHUNK_SIZE do
+				local chunk = table.move(
+					messages,
+					startIndex,
+					math.min(startIndex + CHUNK_SIZE - 1, #messages),
+					1,
+					{}
+				)
+				sendMessage("batch", { messages = chunk })
 			end
 		else
 			for _, message in messages do
@@ -485,7 +493,9 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 
 		local instances = {}
 		local scriptCount = 0
-		local batchSize = 400
+		-- Yield cadence for the snapshot walk. Each task.wait() idles a full
+		-- frame (~16ms); at 400 a 100k-instance place spent ~4s just waiting.
+		local batchSize = 2000
 
 		local queue = {}
 		for _, service in ipairs(game:GetChildren()) do
@@ -596,6 +606,9 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 		if not self.handshakeComplete then
 			self.handshakeComplete = true
 			self:debugPrint("Handshake implicitly satisfied by daemon message")
+			-- Remember the URL that actually worked, so the playtest bridge
+			-- (which cannot rely on unsaved settings) dials the same daemon.
+			pcall(function() self.plugin:SetSetting("AZUL_LAST_WS_URL", self.config.WS_URL) end)
 			if self.ui then self.ui:UpdateHandshakeState(true) end
 			if self._handshakeBindable then pcall(function() self._handshakeBindable:Fire() end) end
 		end
@@ -856,6 +869,87 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 					pendingOutbound = pendingOutbound,
 				},
 			})
+		elseif message.type == "commitDrafts" then
+			implicitHandshake()
+
+			local commitId = message.id
+			local requestedNames: { string }? = if type(message.names) == "table" then message.names else nil
+
+			-- CommitEdits can yield (it talks to the Team Create server), so run
+			-- off the WebSocket handler thread.
+			task.spawn(function()
+				local okDrafts, draftsOrErr = pcall(function()
+					local DraftsService = game:GetService("DraftsService")
+					return DraftsService:GetDrafts()
+				end)
+
+				if not okDrafts then
+					sendMessage("commitDraftsResult", {
+						data = {
+							id = commitId,
+							ok = false,
+							committed = {},
+							error = "DraftsService is unavailable — committing drafts from the CLI requires a Team Create session. Commit via the editor (save/commit the script) instead.",
+						},
+					})
+					return
+				end
+
+				local allDrafts = draftsOrErr :: { LuaSourceContainer }
+				local toCommit: { LuaSourceContainer } = {}
+				local unmatched: { string } = {}
+
+				if requestedNames then
+					for _, wanted in ipairs(requestedNames) do
+						local found = false
+						local wantedLower = string.lower(wanted)
+						for _, draftScript in ipairs(allDrafts) do
+							local fullName = string.lower(draftScript:GetFullName())
+							if
+								fullName == wantedLower
+								or draftScript.Name:lower() == wantedLower
+								or string.sub(fullName, -#wantedLower) == wantedLower
+							then
+								table.insert(toCommit, draftScript)
+								found = true
+							end
+						end
+						if not found then table.insert(unmatched, wanted) end
+					end
+				else
+					toCommit = allDrafts
+				end
+
+				if #toCommit == 0 then
+					sendMessage("commitDraftsResult", {
+						data = { id = commitId, ok = true, committed = {}, unmatched = unmatched },
+					})
+					return
+				end
+
+				local okCommit, commitErr = pcall(function()
+					local DraftsService = game:GetService("DraftsService")
+					DraftsService:CommitEdits(toCommit)
+				end)
+
+				local committedNames: { string } = {}
+				if okCommit then
+					for _, draftScript in ipairs(toCommit) do
+						table.insert(committedNames, draftScript:GetFullName())
+					end
+					self:infoPrint(`Committed {#committedNames} draft(s) via azul commit`)
+				end
+
+				sendMessage("commitDraftsResult", {
+					data = {
+						id = commitId,
+						ok = okCommit,
+						committed = committedNames,
+						unmatched = unmatched,
+						error = if okCommit then nil else `CommitEdits failed: {tostring(commitErr)}`,
+					},
+				})
+			end)
 		elseif message.type == "createInstance" then
 			implicitHandshake()
 
@@ -923,6 +1017,7 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 				self.handshakeComplete = true
 				self:debugPrint("Handshake acknowledged by daemon")
 				self:infoPrint("Handshake with Daemon successful")
+				pcall(function() self.plugin:SetSetting("AZUL_LAST_WS_URL", self.config.WS_URL) end)
 				sendDaemonConfig()
 				if self.ui then self.ui:UpdateHandshakeState(true) end
 				if self._handshakeBindable then pcall(function() self._handshakeBindable:Fire() end) end
@@ -957,7 +1052,7 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 
 		repeat
 			self:debugPrint(`Attempting handshake with daemon... (try {tries}/{HANDSHAKE_MAX_RETRIES})`)
-			sendMessage("handshakeStudio", {})
+			sendMessage("handshakeStudio", { mode = "edit" })
 
 			local startTime = tick()
 			while tick() - startTime < HANDSHAKE_TIMEOUT do

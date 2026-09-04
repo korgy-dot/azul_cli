@@ -40,8 +40,25 @@ export interface ParsedCliArgs {
   //   Sync options
   wait: boolean;
 
+  //   Test/Logs/Exec-play options
+  play: boolean;
+  follow: boolean;
+  testRoot?: string;
+  edit: boolean;
+
+  //   Shot options
+  shotTarget?: string;
+  angle?: string;
+  window?: string;
+
+  //   Playtest VM selector (exec/test/logs): "server" or "client"
+  context?: string;
+
   //   New options (third positional: class name)
   classNameArg?: string;
+
+  //   Commit options (all positionals after the command: draft names)
+  commitTargets: string[];
 
   //   Plugin options
   subcommand?: string;
@@ -93,6 +110,20 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
       // Sync options
       wait: { type: "boolean" },
 
+      // Test/Logs/Exec-play options
+      play: { type: "boolean" },
+      follow: { type: "boolean" },
+      "test-root": { type: "string" },
+      edit: { type: "boolean" },
+
+      // Shot options
+      target: { type: "string" },
+      angle: { type: "string" },
+      window: { type: "string" },
+
+      // Playtest VM selector
+      context: { type: "string" },
+
       // Plugin options
       "plugin-dir": { type: "string" },
 
@@ -141,7 +172,16 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     standalone: getBooleanOption(values, "standalone"),
     flush: getBooleanOption(values, "flush"),
     wait: getBooleanOption(values, "wait"),
+    play: getBooleanOption(values, "play"),
+    follow: getBooleanOption(values, "follow"),
+    testRoot: getStringOption(values, "test-root"),
+    edit: getBooleanOption(values, "edit"),
+    shotTarget: getStringOption(values, "target"),
+    angle: getStringOption(values, "angle"),
+    window: getStringOption(values, "window"),
+    context: getStringOption(values, "context"),
     classNameArg: positionals[2],
+    commitTargets: positionals.slice(1),
     subcommand: positionals[1],
     pluginDir: getStringOption(values, "plugin-dir"),
   };

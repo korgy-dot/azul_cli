@@ -14,6 +14,10 @@ import { StatusCommand } from "./status.js";
 import { SyncCommand } from "./syncCmd.js";
 import { DiffCommand } from "./diff.js";
 import { NewCommand } from "./newCmd.js";
+import { CommitCommand } from "./commitCmd.js";
+import { TestCommand } from "./testCmd.js";
+import { LogsCommand } from "./logsCmd.js";
+import { ShotCommand } from "./shotCmd.js";
 import { checkForDaemonConflicts, warnIfDaemonRunning } from "./daemonRegistry.js";
 import { parseCliArgs } from "./util/cliArgs.js";
 import { getCurrentVersion, getLatestVersion } from "./util/versionUtils.js";
@@ -58,6 +62,10 @@ ${c.bold}Commands:${c.reset}
   ${c.bold}status${c.reset}                    Report daemon/Studio state, per-file sync health, and drafts
   ${c.bold}sync --wait${c.reset}               Flush both sync directions and wait until disk and Studio agree
   ${c.bold}diff <file>${c.reset}               Compare a file on disk with its script's source in Studio
+  ${c.bold}commit [name...]${c.reset}          Commit uncommitted Studio script drafts (Team Create; all drafts if no names)
+  ${c.bold}test${c.reset}                      Run test ModuleScripts (default root: ServerStorage.AzulTests) in the playtest or edit session
+  ${c.bold}logs${c.reset}                      Print console output streamed from a running playtest (--follow to tail)
+  ${c.bold}shot${c.reset}                      Screenshot the Studio window to a PNG (works during playtests; --target frames a model first)
   ${c.bold}new <path> [class]${c.reset}        Create an instance in Studio and wait for its file (default: ModuleScript)
   ${c.bold}plugin install${c.reset}            Build the companion plugin and install it into Roblox Studio
   ${c.bold}plugin build${c.reset}              Build the companion plugin to a .rbxmx without installing
@@ -102,6 +110,8 @@ ${c.bold}Exec Options:${c.reset}
   --json                    Print the full result (logs, return values, error) as JSON
   --waypoint <name>         ChangeHistory waypoint name for undo (default: "azul exec")
   --flush                   Run 'sync --wait' first so the script sees current sources
+  --play                    Run inside the connected playtest session (live game + player)
+  --context <vm>            With --play: which playtest VM runs it — server (default) or client
   --port <number>           Daemon port to talk to (default: the running daemon)
   --standalone              Don't require a daemon; listen and wait for Studio
 
@@ -114,8 +124,36 @@ ${c.bold}Sync Options:${c.reset}
   --json                    Print the flush result as JSON
 
 ${c.bold}Diff Options:${c.reset}
-  ${c.dim}azul diff <file> — path under the sync dir, or a bare script name${c.reset}
+  ${c.dim}azul diff <file> — path under the sync dir, a bare script name, or a path fragment like "Deliveries/Variant2"${c.reset}
+  ${c.dim}exit codes: 0 in sync, 1 differs, 2 error/ambiguous, 3 editor synced but committed .Source stale (draft)${c.reset}
   --json                    Print disk/editor/committed sources as JSON
+
+${c.bold}Commit Options:${c.reset}
+  ${c.dim}azul commit — commit every Studio draft; azul commit Foo Bar — only matching drafts${c.reset}
+  --json                    Print the commit result as JSON
+
+${c.bold}Test Options:${c.reset}
+  ${c.dim}azul test --wait — block until you press Play in Studio, then run the tests inside that session${c.reset}
+  ${c.dim}exit codes: 0 all passed, 1 failures, 2 error/no session/no tests${c.reset}
+  --wait                    Wait for a playtest session to connect before running
+  --edit                    Force edit-mode execution (no running game/player)
+  --context <vm>            Which playtest VM runs the tests: server (default) or client
+  --test-root <path>        Studio dot-path holding test ModuleScripts (default: ServerStorage.AzulTests)
+  --timeout <seconds>       Wait/run budget (default: 120)
+  --json                    Print the full test report as JSON
+
+${c.bold}Logs Options:${c.reset}
+  --follow                  Keep tailing playtest console output until Ctrl+C
+  --context <vm>            Only show output from one playtest VM: server or client
+  --json                    Print entries as JSON
+
+${c.bold}Shot Options:${c.reset}
+  ${c.dim}azul shot — capture what Studio currently shows; azul shot --target Workspace.House --angle front${c.reset}
+  -o, --output <file>       Where to write the PNG (default: .azul/shots/)
+  --target <paths>          Comma-separated Model/BasePart dot-paths to auto-frame and capture in sequence (camera restored after)
+  --angle <preset>          Camera angle for --target: iso (default), front, back, left, right, top
+  --window <substring>      Pick between multiple Studio windows by title
+  --json                    Print the capture result as JSON
 
 ${c.bold}New Options:${c.reset}
   ${c.dim}azul new ReplicatedStorage.Modules.Foo [ModuleScript|Script|LocalScript|<class>]${c.reset}
@@ -169,7 +207,11 @@ if (
   parsedArgs.command !== "status" &&
   parsedArgs.command !== "sync" &&
   parsedArgs.command !== "diff" &&
-  parsedArgs.command !== "new"
+  parsedArgs.command !== "new" &&
+  parsedArgs.command !== "commit" &&
+  parsedArgs.command !== "test" &&
+  parsedArgs.command !== "logs" &&
+  parsedArgs.command !== "shot"
 ) {
   log.warn(
     `Looks like you're trying to run Azul from within a '${config.syncDir}' directory. Running Azul here will create a directory like "/${config.syncDir}/${config.syncDir}/", which may be unintended.`,
@@ -447,6 +489,8 @@ if (parsedArgs.command === "exec") {
     explicitPort: parsedArgs.port,
     standalone: parsedArgs.standalone,
     flush: parsedArgs.flush,
+    play: parsedArgs.play,
+    context: parsedArgs.context,
   }).run();
 
   process.exit(exitCode);
@@ -470,6 +514,50 @@ if (parsedArgs.command === "diff") {
   const exitCode = await new DiffCommand({
     // Second positional: the file or script name to compare
     target: parsedArgs.scriptFile,
+    json: parsedArgs.json,
+    explicitPort: parsedArgs.port,
+  }).run();
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "commit") {
+  const exitCode = await new CommitCommand({
+    targets: parsedArgs.commitTargets,
+    json: parsedArgs.json,
+    explicitPort: parsedArgs.port,
+  }).run();
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "test") {
+  const exitCode = await new TestCommand({
+    root: parsedArgs.testRoot,
+    wait: parsedArgs.wait,
+    edit: parsedArgs.edit,
+    context: parsedArgs.context,
+    timeoutSeconds: parsedArgs.timeout,
+    json: parsedArgs.json,
+    explicitPort: parsedArgs.port,
+  }).run();
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "logs") {
+  const exitCode = await new LogsCommand({
+    follow: parsedArgs.follow,
+    context: parsedArgs.context,
+    json: parsedArgs.json,
+    explicitPort: parsedArgs.port,
+  }).run();
+  process.exit(exitCode);
+}
+
+if (parsedArgs.command === "shot") {
+  const exitCode = await new ShotCommand({
+    output: parsedArgs.output,
+    target: parsedArgs.shotTarget,
+    angle: parsedArgs.angle,
+    window: parsedArgs.window,
     json: parsedArgs.json,
     explicitPort: parsedArgs.port,
   }).run();

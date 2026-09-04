@@ -24,6 +24,8 @@ const PATCH_ACK_TIMEOUT_MS = 10_000;
 const PLUGIN_STATUS_TIMEOUT_MS = 2_000;
 const FLUSH_DEFAULT_TIMEOUT_MS = 10_000;
 const NEW_INSTANCE_TIMEOUT_MS = 15_000;
+/** DraftsService:CommitEdits can hit the network in Team Create; be generous */
+const COMMIT_DRAFTS_TIMEOUT_MS = 30_000;
 
 /**
  * Main orchestrator for the Azul daemon
@@ -37,6 +39,9 @@ export class SyncDaemon {
   private sourcemapGenerator: SourcemapGenerator;
   private batchDepth = 0; // Tracks nested batch processing
   private batchNeedsSourcemapRegen = false; // Defer regen until batch ends
+  private batchNeedsDirCleanup = false; // Defer empty-dir sweep until batch ends
+  /** Debounces batch-end sourcemap regens: a chunked import collapses to one regen */
+  private sourcemapRegenTimer: NodeJS.Timeout | null = null;
   private stopPromise: Promise<void> | null = null;
   private pendingExecs = new Map<
     string,
@@ -50,7 +55,7 @@ export class SyncDaemon {
   /** patchScript sends awaiting a patchApplied ack, keyed by guid */
   private pendingPatchAcks = new Map<
     string,
-    { filePath: string; timer: NodeJS.Timeout }
+    { filePath: string; source: string; timer: NodeJS.Timeout }
   >();
   /** `azul new` waiters: resolve once the file for a guid lands on disk */
   private fileAppearWaiters = new Map<
@@ -58,6 +63,15 @@ export class SyncDaemon {
     { resolve: (filePath: string) => void; timer: NodeJS.Timeout }
   >();
   private syncState = new SyncStateTracker();
+  /** Ring buffer of streamed console output (playtests, connection markers) */
+  private logBuffer: {
+    seq: number;
+    at: string;
+    level: string;
+    message: string;
+    context: string;
+  }[] = [];
+  private logSeq = 0;
   /** Set once the registry record is written, so shutdown removes the right one */
   private registeredProjectRoot: string | null = null;
   private readonly startedAt = new Date().toISOString();
@@ -104,9 +118,22 @@ export class SyncDaemon {
    */
   private setupHandlers(): void {
     // Handle messages from Studio (WebSocket)
-    this.ipc.onMessage((message) => this.handleStudioMessage(message));
+    this.ipc.onMessage((message, source) =>
+      this.handleStudioMessage(message, source),
+    );
     this.ipc.onHandshake(() => {
       this.ipc.requestSnapshot();
+    });
+    this.ipc.onPlayConnection((connected, context) => {
+      this.syncState.event(
+        "playSession",
+        `${context} ${connected ? "connected" : "disconnected"}`,
+      );
+      this.appendLog(
+        "info",
+        `[azul] playtest ${context} session ${connected ? "connected" : "disconnected"}`,
+        "azul",
+      );
     });
 
     // Handle file changes from filesystem
@@ -118,7 +145,39 @@ export class SyncDaemon {
   /**
    * Handle incoming messages from Studio
    */
-  private handleStudioMessage(message: StudioMessage): void {
+  private handleStudioMessage(
+    message: StudioMessage,
+    source: "edit" | "play" | "pending" = "edit",
+  ): void {
+    // Playtest sessions get a strict whitelist: they exist for exec, tests,
+    // and console streaming. Sync-shaped messages from a play session (its
+    // DataModel is runtime state, not the project) must never touch disk, and
+    // a playtest ending must never shut the daemon down.
+    if (source === "play") {
+      switch (message.type) {
+        case "runScriptResult":
+          this.handleRunScriptResult(message.data);
+          break;
+        case "logStream":
+          this.handleLogStream(message.data);
+          break;
+        case "ping":
+          this.ipc.sendToPlay({ type: "pong" });
+          break;
+        case "clientDisconnect":
+          // The playtest stopped; the socket close event does the bookkeeping.
+          break;
+        default:
+          log.debug(`Ignoring ${message.type} from play session`);
+      }
+      return;
+    }
+
+    if (message.type === "logStream") {
+      this.handleLogStream(message.data);
+      return;
+    }
+
     if (message.type === "batch") {
       this.batchDepth += 1;
       try {
@@ -128,10 +187,18 @@ export class SyncDaemon {
       } finally {
         this.batchDepth -= 1;
 
-        // If any delete in this batch missed its prune, only regenerate once at the end
+        // Per-message sourcemap upserts and directory sweeps are skipped
+        // inside a batch (a large import would repeat O(project) work per
+        // instance); do each exactly once now that the batch is applied.
+        // Regens are additionally debounced so a large import that arrives as
+        // several chunked batches regenerates once, not once per chunk.
         if (this.batchDepth === 0 && this.batchNeedsSourcemapRegen) {
-          this.regenerateSourcemap();
+          this.scheduleSourcemapRegen();
           this.batchNeedsSourcemapRegen = false;
+        }
+        if (this.batchDepth === 0 && this.batchNeedsDirCleanup) {
+          this.fileWriter.cleanupEmptyDirectories();
+          this.batchNeedsDirCleanup = false;
         }
       }
       return;
@@ -170,6 +237,7 @@ export class SyncDaemon {
       case "sourceReport":
       case "statusReport":
       case "createInstanceResult":
+      case "commitDraftsResult":
         this.resolvePluginRequest(message.data);
         break;
 
@@ -226,12 +294,61 @@ export class SyncDaemon {
 
     this.syncState.recordPatchResult(data.guid, data.ok === true, data.error);
 
+    // Studio confirmed it holds this content: record it as the last-known
+    // shared state so a later restart snapshot doesn't flag it as a conflict.
+    if (data.ok === true && pending) {
+      this.fileWriter.recordSyncedContent(data.guid, pending.source);
+    }
+
     if (data.ok !== true) {
       const filePath = pending?.filePath ?? data.guid;
       log.error(
         `Studio REJECTED the patch for ${filePath}: ${data.error ?? "unknown error"}. ` +
           `Disk and Studio are now divergent for this file — 'azul diff' shows the difference, ` +
           `'azul push' can force the disk version in.`,
+      );
+    }
+  }
+
+  private static readonly LOG_BUFFER_MAX = 5000;
+
+  private appendLog(level: string, message: string, context: string): void {
+    this.logBuffer.push({
+      seq: ++this.logSeq,
+      at: new Date().toISOString(),
+      level,
+      message,
+      context,
+    });
+    if (this.logBuffer.length > SyncDaemon.LOG_BUFFER_MAX) {
+      this.logBuffer.splice(
+        0,
+        this.logBuffer.length - SyncDaemon.LOG_BUFFER_MAX,
+      );
+    }
+  }
+
+  /** Console output streamed from a session; buffered for `azul logs` */
+  private handleLogStream(data: {
+    context?: string;
+    entries?: { level?: string; message?: string }[];
+    dropped?: number;
+  }): void {
+    if (!data || !Array.isArray(data.entries)) return;
+    const context = typeof data.context === "string" ? data.context : "play";
+    for (const entry of data.entries) {
+      if (typeof entry?.message !== "string") continue;
+      this.appendLog(
+        typeof entry.level === "string" ? entry.level : "print",
+        entry.message,
+        context,
+      );
+    }
+    if (typeof data.dropped === "number" && data.dropped > 0) {
+      this.appendLog(
+        "warn",
+        `[azul] ${data.dropped} console line(s) dropped (stream buffer overflow)`,
+        context,
       );
     }
   }
@@ -338,6 +455,46 @@ export class SyncDaemon {
         startedAt: this.startedAt,
         sync: this.syncState.summary(this.fileWriter.getAllMappings().size),
         studio,
+        play: {
+          connected: this.ipc.isPlayConnected(),
+          contexts: this.ipc.getPlayContexts(),
+        },
+      });
+      return;
+    }
+
+    if (req.method === "GET" && url === "/logs") {
+      if (!isLoopback) {
+        respondJson(403, { error: "logs is only allowed from localhost" });
+        return;
+      }
+
+      const params = new URLSearchParams(queryString ?? "");
+      const afterRaw = Number(params.get("after") ?? 0);
+      const after = Number.isFinite(afterRaw) ? afterRaw : 0;
+      const limitRaw = Number(params.get("limit") ?? 500);
+      const limit =
+        Number.isFinite(limitRaw) && limitRaw > 0 ? Math.min(limitRaw, 2000) : 500;
+      const contextFilter = params.get("context");
+
+      // Paginate over the raw window, filter within it: the cursor advances
+      // past everything scanned (so filtered-out entries aren't re-read) but
+      // never past entries the limit cut off.
+      const window = this.logBuffer
+        .filter((entry) => entry.seq > after)
+        .slice(0, limit);
+      const entries = contextFilter
+        ? window.filter(
+            (entry) =>
+              entry.context === contextFilter || entry.context === "azul",
+          )
+        : window;
+
+      respondJson(200, {
+        entries,
+        cursor: window.length > 0 ? window[window.length - 1].seq : after,
+        playConnected: this.ipc.isPlayConnected(),
+        playContexts: this.ipc.getPlayContexts(),
       });
       return;
     }
@@ -424,6 +581,67 @@ export class SyncDaemon {
       return;
     }
 
+    if (req.method === "POST" && url === "/commit") {
+      if (!isLoopback) {
+        respondJson(403, { error: "commit is only allowed from localhost" });
+        return;
+      }
+
+      let names: string[] | undefined;
+      try {
+        const body = await this.readRequestBody(req, 64 * 1024);
+        if (body) {
+          const parsed = JSON.parse(body);
+          if (Array.isArray(parsed.names)) {
+            names = parsed.names.filter(
+              (n: unknown): n is string => typeof n === "string" && n.length > 0,
+            );
+          }
+        }
+      } catch {
+        respondJson(400, { error: "Request body must be valid JSON" });
+        return;
+      }
+
+      if (!this.ipc.isConnected()) {
+        respondJson(503, { error: "Studio is not connected to the daemon" });
+        return;
+      }
+
+      const reply = await this.requestFromPlugin<{
+        ok?: boolean;
+        committed?: unknown;
+        unmatched?: unknown;
+        error?: string;
+      }>(
+        (id) => ({ type: "commitDrafts", id, names }),
+        COMMIT_DRAFTS_TIMEOUT_MS,
+      );
+
+      if (!reply) {
+        respondJson(502, {
+          error:
+            "Studio never responded to commitDrafts (plugin may be outdated — run 'azul plugin install' and restart Studio)",
+        });
+        return;
+      }
+
+      const committed = Array.isArray(reply.committed)
+        ? reply.committed.filter((c): c is string => typeof c === "string")
+        : [];
+      if (committed.length > 0) {
+        this.syncState.event("draftsCommitted", committed.join(", "));
+      }
+
+      respondJson(reply.ok === true ? 200 : 502, {
+        ok: reply.ok === true,
+        committed,
+        unmatched: Array.isArray(reply.unmatched) ? reply.unmatched : [],
+        error: reply.error ?? null,
+      });
+      return;
+    }
+
     if (req.method === "POST" && url === "/new") {
       if (!isLoopback) {
         respondJson(403, { error: "new is only allowed from localhost" });
@@ -486,6 +704,8 @@ export class SyncDaemon {
         waypoint?: unknown;
         timeoutMs?: unknown;
         flush?: unknown;
+        target?: unknown;
+        context?: unknown;
       };
       try {
         payload = JSON.parse(body);
@@ -499,7 +719,22 @@ export class SyncDaemon {
         return;
       }
 
-      if (!this.ipc.isConnected()) {
+      const targetPlay = payload.target === "play";
+      const playContext =
+        typeof payload.context === "string" && payload.context.length > 0
+          ? payload.context
+          : undefined;
+      if (targetPlay && !this.ipc.isPlayConnected(playContext)) {
+        const contexts = this.ipc.getPlayContexts();
+        respondJson(503, {
+          error: playContext
+            ? `No playtest session for context "${playContext}" (connected: ${contexts.join(", ") || "none"}). ` +
+              `The plugin copy in that VM may not have connected — check the playtest Output for the bridge message.`
+            : "No playtest session is connected. Press Play/Run in Studio (with the Azul plugin installed) and retry.",
+        });
+        return;
+      }
+      if (!targetPlay && !this.ipc.isConnected()) {
         respondJson(503, { error: "Studio is not connected to the daemon" });
         return;
       }
@@ -513,7 +748,7 @@ export class SyncDaemon {
 
       // `azul exec --flush`: drain both sync directions first so the script
       // sees current sources instead of racing in-flight patches.
-      if (payload.flush === true) {
+      if (payload.flush === true && !targetPlay) {
         await this.flushSync(FLUSH_DEFAULT_TIMEOUT_MS);
       }
 
@@ -527,6 +762,8 @@ export class SyncDaemon {
             typeof payload.waypoint === "string" ? payload.waypoint : undefined,
         },
         timeoutMs,
+        targetPlay,
+        playContext,
       );
 
       if (!result) {
@@ -556,6 +793,8 @@ export class SyncDaemon {
       waypoint?: string;
     },
     timeoutMs: number,
+    targetPlay = false,
+    playContext?: string,
   ): Promise<ExecResult | null> {
     return new Promise((resolve) => {
       const id = generateGUID();
@@ -570,14 +809,17 @@ export class SyncDaemon {
         timer,
       });
 
-      const sent = this.ipc.send({
-        type: "runScript",
+      const message = {
+        type: "runScript" as const,
         id,
         source: request.source,
         chunkName: request.chunkName,
         args: request.args,
         waypoint: request.waypoint,
-      });
+      };
+      const sent = targetPlay
+        ? this.ipc.sendToPlay(message, playContext)
+        : this.ipc.send(message);
 
       if (!sent) {
         this.pendingExecs.delete(id);
@@ -624,6 +866,7 @@ export class SyncDaemon {
     studioFlushed: boolean;
     pendingPatches: number;
     failedPatches: { filePath: string; error: string; at: string }[];
+    snapshotConflicts: { filePath: string; quarantinePath: string | null }[];
   }> {
     const deadline = Date.now() + timeoutMs;
 
@@ -652,8 +895,20 @@ export class SyncDaemon {
         at: f.failedAt ?? "",
       }));
 
+    // Unresolved snapshot conflicts mean disk and Studio do NOT agree on
+    // those files, no matter how clean the patch queues are.
+    const conflicts = this.syncState.getSnapshotConflicts().map((c) => ({
+      filePath: c.filePath,
+      quarantinePath: c.quarantinePath,
+    }));
+
     const connected = this.ipc.isConnected();
-    const ok = connected && studioFlushed && pending === 0 && failed.length === 0;
+    const ok =
+      connected &&
+      studioFlushed &&
+      pending === 0 &&
+      failed.length === 0 &&
+      conflicts.length === 0;
 
     let error: string | undefined;
     if (!connected) {
@@ -665,6 +920,8 @@ export class SyncDaemon {
       error = `${pending} patch(es) still unconfirmed after ${timeoutMs}ms`;
     } else if (failed.length > 0) {
       error = `${failed.length} file(s) failed to sync`;
+    } else if (conflicts.length > 0) {
+      error = `${conflicts.length} unresolved snapshot conflict(s) — disk and Studio hold different content for these files`;
     }
 
     this.syncState.event(
@@ -672,13 +929,25 @@ export class SyncDaemon {
       ok ? "completed" : `incomplete: ${error ?? "unknown"}`,
     );
 
-    return { ok, error, studioFlushed, pendingPatches: pending, failedPatches: failed };
+    return {
+      ok,
+      error,
+      studioFlushed,
+      pendingPatches: pending,
+      failedPatches: failed,
+      snapshotConflicts: conflicts,
+    };
   }
 
   /**
    * Turn a user-supplied diff target into a tracked file. Accepts an absolute
-   * path, a path relative to the project or sync dir, or a bare name
-   * ("StatsSystem") matched against tracked files' basenames.
+   * path, a path relative to the project or sync dir, a bare name
+   * ("StatsSystem"), or a path fragment ("Deliveries/Variant2") that
+   * disambiguates between same-named scripts.
+   *
+   * Matching is tiered — an exact relative path beats a path suffix, which
+   * beats a bare-name match, which beats a fragment match — so a more precise
+   * target is never reported ambiguous because of looser matches.
    */
   private resolveDiffTarget(
     target: string,
@@ -695,34 +964,53 @@ export class SyncDaemon {
       if (guid) return { guid, filePath: candidate };
     }
 
-    // Bare-name match: "StatsSystem" should find ".../StatsSystem.module.luau"
     const normalizedTarget = target.replace(/\\/g, "/").toLowerCase();
-    const matches: { guid: string; filePath: string }[] = [];
+    const stripExtensions = (name: string): string =>
+      name
+        .toLowerCase()
+        .replace(/\.(server|client|module)?\.?(lua|luau)$/, "")
+        .replace(/\.(lua|luau)$/, "");
+    const targetStem = stripExtensions(normalizedTarget);
+
+    type Match = { guid: string; filePath: string };
+    // Tiers, most precise first; the first non-empty tier decides.
+    const tiers: Match[][] = [[], [], [], []];
+
     for (const [guid, mapping] of this.fileWriter.getAllMappings()) {
       const rel = path
         .relative(baseDir, mapping.filePath)
         .replace(/\\/g, "/")
         .toLowerCase();
-      const stem = path
-        .basename(mapping.filePath)
-        .toLowerCase()
-        .replace(/\.(server|client|module)?\.?(lua|luau)$/, "")
-        .replace(/\.(lua|luau)$/, "");
-      if (
-        rel === normalizedTarget ||
+      const stem = stripExtensions(path.basename(mapping.filePath));
+      const relStemmed = rel.replace(/\.(server|client|module)?\.?(lua|luau)$/, "");
+      const match: Match = { guid, filePath: mapping.filePath };
+
+      if (rel === normalizedTarget) {
+        tiers[0].push(match);
+      } else if (
         rel.endsWith(`/${normalizedTarget}`) ||
-        stem === normalizedTarget
+        relStemmed.endsWith(`/${targetStem}`)
       ) {
-        matches.push({ guid, filePath: mapping.filePath });
+        tiers[1].push(match);
+      } else if (stem === normalizedTarget) {
+        tiers[2].push(match);
+      } else if (
+        normalizedTarget.includes("/") &&
+        (rel.includes(normalizedTarget) || relStemmed.includes(targetStem))
+      ) {
+        // Path fragment: "Deliveries/Variant2" matches ".../Deliveries/Variant2.server.luau"
+        tiers[3].push(match);
       }
     }
 
-    if (matches.length === 1) return matches[0];
-    if (matches.length > 1) {
-      return {
-        error: `"${target}" is ambiguous`,
-        candidates: matches.map((m) => path.relative(baseDir, m.filePath)),
-      };
+    for (const matches of tiers) {
+      if (matches.length === 1) return matches[0];
+      if (matches.length > 1) {
+        return {
+          error: `"${target}" is ambiguous — ${matches.length} tracked files match. Use a longer path fragment (e.g. "ParentFolder/${path.basename(target)}"):`,
+          candidates: matches.map((m) => path.relative(baseDir, m.filePath)),
+        };
+      }
     }
     return { error: `No tracked file matches "${target}"` };
   }
@@ -825,7 +1113,12 @@ export class SyncDaemon {
   }
 
   /**
-   * Handle full snapshot from Studio
+   * Handle full snapshot from Studio.
+   *
+   * Not a blind rewrite: files whose disk content changed since the daemon
+   * last wrote them (edits made while the daemon was down) are conflicts. The
+   * default policy keeps the disk version and quarantines Studio's copy;
+   * either way both versions survive and the conflict is reported loudly.
    */
   private handleFullSnapshot(data: any[]): void {
     log.info("Received full snapshot from Studio");
@@ -833,8 +1126,11 @@ export class SyncDaemon {
     // Update tree
     this.tree.applyFullSnapshot(data);
 
-    // Write all scripts to filesystem
-    this.fileWriter.writeTree(this.tree.getAllNodes());
+    // Write all scripts to filesystem, conflict-aware
+    const conflicts = this.fileWriter.writeTree(this.tree.getAllNodes(), {
+      conflictPolicy: config.snapshotConflictPolicy,
+      conflictDir: this.getConflictDir(),
+    });
 
     // Remove any pre-existing files that are no longer mapped (optional)
     this.cleanupOrphanFiles();
@@ -848,17 +1144,55 @@ export class SyncDaemon {
     // Log statistics
     const stats = this.tree.getStats();
 
-    // The snapshot rewrote disk from Studio: all per-file state starts fresh
+    // The snapshot reconciled disk with Studio: all per-file state starts fresh
     for (const pending of this.pendingPatchAcks.values()) {
       clearTimeout(pending.timer);
     }
     this.pendingPatchAcks.clear();
     this.syncState.resetAfterSnapshot(stats.scriptNodes);
+    this.syncState.setSnapshotConflicts(conflicts);
+    this.reportSnapshotConflicts(conflicts);
 
     this.refreshAgentDocs(stats.scriptNodes);
 
     log.success(
       `Sync complete: ${stats.scriptNodes} scripts, ${stats.totalNodes} total nodes`,
+    );
+  }
+
+  /** Where snapshot conflicts save the losing side's content */
+  private getConflictDir(): string {
+    return path.resolve(config.projectRoot, ".azul", "conflicts");
+  }
+
+  private reportSnapshotConflicts(
+    conflicts: ReturnType<FileWriter["writeTree"]>,
+  ): void {
+    if (conflicts.length === 0) {
+      return;
+    }
+
+    log.error(
+      `SNAPSHOT CONFLICT: ${conflicts.length} file(s) on disk changed since the last sync ` +
+        `and differ from what Studio holds. Nothing was silently discarded:`,
+    );
+    for (const conflict of conflicts) {
+      if (conflict.resolution === "preserved-disk") {
+        log.error(
+          `  - ${conflict.relPath}: KEPT the disk version. Studio's version saved to ` +
+            `${conflict.quarantinePath ?? "(quarantine write failed!)"}`,
+        );
+      } else {
+        log.error(
+          `  - ${conflict.relPath}: OVERWROTE disk with Studio's version (snapshotConflictPolicy=overwrite). ` +
+            `The disk version was backed up to ${conflict.quarantinePath ?? "(backup write failed!)"}`,
+        );
+      }
+    }
+    log.info(
+      "  To accept the DISK version: save/touch the file (it syncs to Studio as usual). " +
+        "To accept STUDIO's version: copy the quarantined file back over. " +
+        "'azul status' lists unresolved conflicts; 'azul diff <file>' shows the difference.",
     );
   }
 
@@ -932,15 +1266,21 @@ export class SyncDaemon {
         this.noteStudioWrite(guid, written);
       }
 
-      // Incrementally update sourcemap entry for this script
-      this.sourcemapGenerator.upsertSubtree(
-        node,
-        this.tree.getAllNodes(),
-        this.fileWriter.getAllMappings(),
-        config.sourcemapPath,
-        undefined,
-        false,
-      );
+      // Incrementally update sourcemap entry for this script. In a batch,
+      // defer to one full regeneration at the end instead of paying an
+      // O(project) upsert per message.
+      if (this.batchDepth > 0) {
+        this.batchNeedsSourcemapRegen = true;
+      } else {
+        this.sourcemapGenerator.upsertSubtree(
+          node,
+          this.tree.getAllNodes(),
+          this.fileWriter.getAllMappings(),
+          config.sourcemapPath,
+          undefined,
+          false,
+        );
+      }
     }
   }
 
@@ -984,17 +1324,32 @@ export class SyncDaemon {
       this.isScriptClass(node.className);
 
     if (shouldUpdateSourcemap) {
-      this.sourcemapGenerator.upsertSubtree(
-        node,
-        this.tree.getAllNodes(),
-        this.fileWriter.getAllMappings(),
-        config.sourcemapPath,
-        update.prevPath,
-        update.isNew,
-      );
+      if (this.batchDepth > 0) {
+        // A large import delivers one instanceUpdated per piece; regenerate
+        // once at batch end instead of upserting per instance.
+        this.batchNeedsSourcemapRegen = true;
+      } else {
+        this.sourcemapGenerator.upsertSubtree(
+          node,
+          this.tree.getAllNodes(),
+          this.fileWriter.getAllMappings(),
+          config.sourcemapPath,
+          update.prevPath,
+          update.isNew,
+        );
+      }
     }
 
-    this.fileWriter.cleanupEmptyDirectories();
+    // Only moves/renames can strand empty directories (writeScript already
+    // prunes the old file's parents); a full sync-dir sweep per new instance
+    // is what made big imports crawl.
+    if (update.pathChanged || update.nameChanged || update.parentChanged) {
+      if (this.batchDepth > 0) {
+        this.batchNeedsDirCleanup = true;
+      } else {
+        this.fileWriter.cleanupEmptyDirectories();
+      }
+    }
   }
 
   /**
@@ -1046,24 +1401,23 @@ export class SyncDaemon {
       }
     }
 
-    // Remove subtree from sourcemap
-    const outputPath = config.sourcemapPath;
-    const pruned = this.sourcemapGenerator.prunePath(
-      pathSegments,
-      outputPath,
-      this.tree.getAllNodes(),
-      this.fileWriter.getAllMappings(),
-      node.className,
-      node.guid,
-    );
+    // Remove subtree from sourcemap. Inside a batch, skip per-delete pruning
+    // and regenerate once at the end.
+    if (this.batchDepth > 0) {
+      this.batchNeedsSourcemapRegen = true;
+    } else {
+      const outputPath = config.sourcemapPath;
+      const pruned = this.sourcemapGenerator.prunePath(
+        pathSegments,
+        outputPath,
+        this.tree.getAllNodes(),
+        this.fileWriter.getAllMappings(),
+        node.className,
+        node.guid,
+      );
 
-    // If prune failed to find the path (e.g., sourcemap drift), rebuild once to stay consistent
-    if (!pruned) {
-      if (this.batchDepth > 0) {
-        // Defer regeneration until the batch completes to avoid repeated full rebuilds
-        this.batchNeedsSourcemapRegen = true;
-        log.debug("Regenerating sourcemap after batched prune miss");
-      } else {
+      // If prune failed to find the path (e.g., sourcemap drift), rebuild once to stay consistent
+      if (!pruned) {
         log.debug("Regenerating sourcemap due to prune miss");
         this.regenerateSourcemap();
       }
@@ -1083,20 +1437,28 @@ export class SyncDaemon {
           this.fileWatcher.suppressNextChange(newFilePath, scriptToRename.source);
           this.fileWriter.writeScript(scriptToRename);
 
-          // Upsert the subtree into the sourcemap
-          this.sourcemapGenerator.upsertSubtree(
-            scriptToRename,
-            this.tree.getAllNodes(),
-            this.fileWriter.getAllMappings(),
-            config.sourcemapPath,
-            undefined,
-            false,
-          );
+          // Upsert the subtree into the sourcemap (deferred inside batches)
+          if (this.batchDepth > 0) {
+            this.batchNeedsSourcemapRegen = true;
+          } else {
+            this.sourcemapGenerator.upsertSubtree(
+              scriptToRename,
+              this.tree.getAllNodes(),
+              this.fileWriter.getAllMappings(),
+              config.sourcemapPath,
+              undefined,
+              false,
+            );
+          }
         }
       }
     }
 
-    this.fileWriter.cleanupEmptyDirectories();
+    if (this.batchDepth > 0) {
+      this.batchNeedsDirCleanup = true;
+    } else {
+      this.fileWriter.cleanupEmptyDirectories();
+    }
   }
 
   /**
@@ -1139,8 +1501,8 @@ export class SyncDaemon {
       );
       log.error(
         `NOT SYNCED: ${relPath} changed on disk but Studio is not connected. ` +
-          `The file will stay divergent until Studio reconnects (which resnapshots FROM Studio, overwriting it) — ` +
-          `use 'azul push' to force it in, or reconnect and re-save.`,
+          `On reconnect the snapshot will flag it as a conflict (your disk version is kept and Studio's is quarantined) — ` +
+          `use 'azul push' to force it in now, or reconnect and re-save.`,
       );
       return;
     }
@@ -1165,7 +1527,19 @@ export class SyncDaemon {
           `If the plugin predates patch acks, run 'azul plugin install' and restart Studio.`,
       );
     }, PATCH_ACK_TIMEOUT_MS);
-    this.pendingPatchAcks.set(guid, { filePath: relPath, timer });
+    this.pendingPatchAcks.set(guid, { filePath: relPath, source, timer });
+  }
+
+  /** Debounced regen: bursts of chunked batches collapse into one rebuild */
+  private scheduleSourcemapRegen(): void {
+    if (this.sourcemapRegenTimer) {
+      clearTimeout(this.sourcemapRegenTimer);
+    }
+    this.sourcemapRegenTimer = setTimeout(() => {
+      this.sourcemapRegenTimer = null;
+      this.regenerateSourcemap();
+    }, 300);
+    this.sourcemapRegenTimer.unref?.();
   }
 
   /**
@@ -1233,6 +1607,13 @@ export class SyncDaemon {
       }
       this.fileAppearWaiters.clear();
       await this.fileWatcher.stop();
+      if (this.sourcemapRegenTimer) {
+        clearTimeout(this.sourcemapRegenTimer);
+        this.sourcemapRegenTimer = null;
+        this.regenerateSourcemap();
+      }
+      this.fileWriter.flushManifest();
+      this.sourcemapGenerator.flush();
       this.ipc.send({ type: "daemonDisconnect" });
       await new Promise((resolve) => setTimeout(resolve, 50));
       this.ipc.close();
@@ -1261,6 +1642,11 @@ export class SyncDaemon {
 
   /**
    * Delete files under syncDir that are not mapped to any instance (opt-in).
+   *
+   * Only files whose content still matches what the daemon last wrote are
+   * deleted — those are safe to remove because their content lives in Studio's
+   * history. A file the daemon never wrote, or one that changed since, may be
+   * the only copy of someone's work: it is kept and reported instead.
    */
   private cleanupOrphanFiles(): void {
     if (!config.deleteOrphansOnConnect) {
@@ -1275,6 +1661,7 @@ export class SyncDaemon {
     }
 
     let removedFiles: string[] = [];
+    let keptFiles: string[] = [];
 
     const walk = (dir: string): void => {
       if (!fs.existsSync(dir)) return;
@@ -1285,11 +1672,26 @@ export class SyncDaemon {
           walk(fullPath);
         } else {
           if (!mapped.has(path.resolve(fullPath))) {
+            let content: string | null = null;
             try {
-              fs.unlinkSync(fullPath);
-              removedFiles.push(entry.name);
-            } catch (error) {
-              log.warn("Failed to delete orphan file:", fullPath, error);
+              content = fs.readFileSync(fullPath, "utf-8");
+            } catch {
+              content = null;
+            }
+
+            if (
+              content !== null &&
+              this.fileWriter.wasLastWrittenContent(fullPath, content)
+            ) {
+              try {
+                fs.unlinkSync(fullPath);
+                this.fileWriter.forgetManifestEntry(fullPath);
+                removedFiles.push(entry.name);
+              } catch (error) {
+                log.warn("Failed to delete orphan file:", fullPath, error);
+              }
+            } else {
+              keptFiles.push(path.relative(baseDir, fullPath));
             }
           }
         }
@@ -1301,6 +1703,12 @@ export class SyncDaemon {
       this.fileWriter.cleanupEmptyDirectories();
       log.success(
         `Removed ${removedFiles.length} orphan file(s) from sync directory (${removedFiles.join(", ")})`,
+      );
+    }
+    if (keptFiles.length > 0) {
+      log.warn(
+        `Kept ${keptFiles.length} unmapped file(s) that Azul did not write (or that changed since): ` +
+          `${keptFiles.join(", ")}. They do not sync — use 'azul new'/'azul push' to add them to Studio, or delete them manually.`,
       );
     }
   }

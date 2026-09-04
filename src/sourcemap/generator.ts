@@ -2,6 +2,7 @@ import * as fs from "fs";
 import * as path from "path";
 import { TreeNode } from "../fs/treeManager.js";
 import { FileMapping } from "../fs/fileWriter.js";
+import { config } from "../config.js";
 import { log } from "../util/log.js";
 
 /**
@@ -22,9 +23,29 @@ interface SourcemapRoot {
 }
 
 /**
+ * How long to coalesce sourcemap writes. The first write after a quiet period
+ * goes to disk immediately; further writes inside the window only update the
+ * in-memory tree and are flushed once at the end. Without this, a batch of N
+ * changes from Studio rewrote the entire sourcemap.json N times — at large
+ * sourcemap sizes (e.g. after `azul pack`) that is hundreds of MB/s of
+ * needless disk writes, and the synchronous serialization also stalls the
+ * daemon's HTTP endpoints.
+ */
+const WRITE_COALESCE_MS = 1_000;
+
+/**
  * Generates Rojo-compatible sourcemap.json for luau-lsp
  */
 export class SourcemapGenerator {
+  /** In-memory copy of the last sourcemap; avoids re-reading + re-parsing the file per change */
+  private cachedRoot: SourcemapRoot | null = null;
+  private cachedPath: string | null = null;
+  /** mtime of our last disk write, to detect external writers (e.g. `azul pack`) */
+  private lastWrittenMtimeMs: number | null = null;
+  private writeTimer: NodeJS.Timeout | null = null;
+  private pendingWritePath: string | null = null;
+  private lastWriteAt = 0;
+
   constructor() {}
 
   private sortTreeNodes(nodes: Iterable<TreeNode>): TreeNode[] {
@@ -39,27 +60,6 @@ export class SourcemapGenerator {
     });
   }
 
-  private getDuplicatePaths(
-    nodes: Map<string, TreeNode>,
-  ): { path: string[]; nodes: TreeNode[] }[] {
-    const buckets = new Map<string, TreeNode[]>();
-
-    for (const node of nodes.values()) {
-      const key = node.path.join("\u0001");
-      const bucket = buckets.get(key) ?? [];
-      bucket.push(node);
-      buckets.set(key, bucket);
-    }
-
-    const duplicates: { path: string[]; nodes: TreeNode[] }[] = [];
-    for (const [key, bucket] of buckets.entries()) {
-      if (bucket.length > 1) {
-        duplicates.push({ path: key.split("\u0001"), nodes: bucket });
-      }
-    }
-
-    return duplicates;
-  }
 
   private findRootNode(nodes: Map<string, TreeNode>): TreeNode | null {
     const root = nodes.get("root");
@@ -88,13 +88,6 @@ export class SourcemapGenerator {
     oldPath?: string[],
     isNew?: boolean,
   ): void {
-    const duplicates = this.getDuplicatePaths(allNodes);
-    if (duplicates.length > 0) {
-      log.debug(
-        `Duplicate instance paths detected (${duplicates.length}); proceeding with GUID-based incremental update`,
-      );
-    }
-
     try {
       const sourcemap = this.readOrCreateRoot(outputPath);
 
@@ -105,11 +98,16 @@ export class SourcemapGenerator {
 
       const newSubtree = this.buildNodeFromTree(node, fileMappings);
       if (newSubtree) {
+        // One O(n) index build instead of an O(n) scan per ancestor segment
+        const pathIndex = new Map<string, TreeNode>();
+        for (const candidate of allNodes.values()) {
+          pathIndex.set(JSON.stringify(candidate.path), candidate);
+        }
         this.insertNodeAtPath(
           sourcemap,
           newSubtree,
           node.path,
-          allNodes,
+          pathIndex,
           Boolean(isNew),
         );
         this.write(sourcemap, outputPath);
@@ -165,12 +163,53 @@ export class SourcemapGenerator {
   }
 
   /**
-   * Write sourcemap to file
+   * Write sourcemap to file (coalesced).
+   *
+   * The in-memory tree is updated immediately; disk writes are rate-limited to
+   * one per WRITE_COALESCE_MS. A quiet-period write flushes right away, so a
+   * single change is on disk instantly; only storms are coalesced.
    */
   public write(
     sourcemap: SourcemapRoot,
     outputPath: string = "sourcemap.json",
   ): void {
+    this.cachedRoot = sourcemap;
+    this.cachedPath = path.resolve(outputPath);
+    this.pendingWritePath = outputPath;
+
+    if (this.writeTimer) {
+      // A flush is already scheduled; it will pick up the latest tree.
+      return;
+    }
+
+    const sinceLast = Date.now() - this.lastWriteAt;
+    if (sinceLast >= WRITE_COALESCE_MS) {
+      this.writeNow();
+      return;
+    }
+
+    this.writeTimer = setTimeout(() => {
+      this.writeTimer = null;
+      this.writeNow();
+    }, WRITE_COALESCE_MS - sinceLast);
+    // A pending sourcemap flush must never keep the process alive on its own
+    this.writeTimer.unref?.();
+  }
+
+  /** Flush any coalesced sourcemap write to disk now (call on daemon shutdown) */
+  public flush(): void {
+    if (this.writeTimer) {
+      clearTimeout(this.writeTimer);
+      this.writeTimer = null;
+      this.writeNow();
+    }
+  }
+
+  private writeNow(): void {
+    const outputPath = this.pendingWritePath;
+    if (!outputPath || !this.cachedRoot) return;
+    this.pendingWritePath = null;
+
     try {
       // Ensure destination directory exists
       const dir = path.dirname(outputPath);
@@ -178,8 +217,30 @@ export class SourcemapGenerator {
         fs.mkdirSync(dir, { recursive: true });
       }
 
-      const json = JSON.stringify(sourcemap, null, 2);
-      fs.writeFileSync(outputPath, json, "utf-8");
+      // Compact by default: pretty-printing inflates a large sourcemap by
+      // 30-50% on every write and costs extra serialization time. Rojo emits
+      // compact sourcemaps too; set prettySourcemap for human-readable output.
+      const json = config.prettySourcemap
+        ? JSON.stringify(this.cachedRoot, null, 2)
+        : JSON.stringify(this.cachedRoot);
+
+      // Write-then-rename so readers (luau-lsp watches this file) never see a
+      // half-written sourcemap. Rename can fail on Windows if a reader holds
+      // the target open; fall back to an in-place write.
+      const tmpPath = `${outputPath}.azul-tmp`;
+      fs.writeFileSync(tmpPath, json, "utf-8");
+      try {
+        fs.renameSync(tmpPath, outputPath);
+      } catch {
+        fs.writeFileSync(outputPath, json, "utf-8");
+        fs.rmSync(tmpPath, { force: true });
+      }
+      this.lastWriteAt = Date.now();
+      try {
+        this.lastWrittenMtimeMs = fs.statSync(outputPath).mtimeMs;
+      } catch {
+        this.lastWrittenMtimeMs = null;
+      }
       log.debug(`Sourcemap written to: ${outputPath}`);
     } catch (error) {
       log.error("Failed to write sourcemap:", error);
@@ -241,12 +302,35 @@ export class SourcemapGenerator {
 
   /**
    * Read an existing sourcemap or create a new root.
+   *
+   * Served from the in-memory cache when it is authoritative: either a
+   * coalesced write is still pending (cache is newer than disk), or the file's
+   * mtime matches our last write (nobody else touched it). An external writer
+   * — `azul pack` adds properties the daemon doesn't know about — bumps the
+   * mtime and forces a re-read so its data is preserved.
    */
   private readOrCreateRoot(outputPath: string): SourcemapRoot {
+    const resolved = path.resolve(outputPath);
+    if (this.cachedRoot && this.cachedPath === resolved) {
+      if (this.pendingWritePath !== null) {
+        return this.cachedRoot;
+      }
+      try {
+        if (fs.statSync(resolved).mtimeMs === this.lastWrittenMtimeMs) {
+          return this.cachedRoot;
+        }
+      } catch {
+        // File vanished: fall through and recreate
+      }
+    }
+
     if (fs.existsSync(outputPath)) {
       try {
         const raw = fs.readFileSync(outputPath, "utf-8");
-        return JSON.parse(raw) as SourcemapRoot;
+        const parsed = JSON.parse(raw) as SourcemapRoot;
+        this.cachedRoot = parsed;
+        this.cachedPath = resolved;
+        return parsed;
       } catch (error) {
         log.warn("Failed to read existing sourcemap, recreating:", error);
       }
@@ -266,7 +350,7 @@ export class SourcemapGenerator {
     root: SourcemapRoot,
     newNode: SourcemapNode,
     pathSegments: string[],
-    allNodes: Map<string, TreeNode>,
+    pathIndex: Map<string, TreeNode>,
     isNewEntry: boolean,
   ): void {
     if (pathSegments.length === 0) return;
@@ -275,9 +359,8 @@ export class SourcemapGenerator {
 
     for (let i = 0; i < pathSegments.length; i++) {
       const segment = pathSegments[i];
-      const ancestorNode = this.findNodeByPath(
-        allNodes,
-        pathSegments.slice(0, i + 1),
+      const ancestorNode = pathIndex.get(
+        JSON.stringify(pathSegments.slice(0, i + 1)),
       );
       const ancestorGuid = ancestorNode?.guid;
 
@@ -336,18 +419,6 @@ export class SourcemapGenerator {
     }
   }
 
-  private findNodeByPath(
-    nodes: Map<string, TreeNode>,
-    pathSegments: string[],
-  ): TreeNode | undefined {
-    for (const node of nodes.values()) {
-      if (this.pathsMatch(node.path, pathSegments)) {
-        return node;
-      }
-    }
-    return undefined;
-  }
-
   /**
    * Generate and write sourcemap in one call
    */
@@ -373,13 +444,14 @@ export class SourcemapGenerator {
     targetGuid?: string,
   ): boolean {
     try {
-      if (!fs.existsSync(outputPath)) {
+      const hasCache =
+        this.cachedRoot && this.cachedPath === path.resolve(outputPath);
+      if (!hasCache && !fs.existsSync(outputPath)) {
         this.generateAndWrite(nodes, fileMappings, outputPath);
         return true;
       }
 
-      const raw = fs.readFileSync(outputPath, "utf-8");
-      const json = JSON.parse(raw) as SourcemapRoot;
+      const json = this.readOrCreateRoot(outputPath);
 
       const removed = this.removePath(
         json,

@@ -15,6 +15,8 @@ interface FlushResponse {
   studioFlushed: boolean;
   pendingPatches: number;
   failedPatches: { filePath: string; error: string; at: string }[];
+  /** Absent when talking to an older daemon */
+  snapshotConflicts?: { filePath: string; quarantinePath: string | null }[];
 }
 
 /**
@@ -77,6 +79,12 @@ export class SyncCommand {
     if (result.failedPatches.length > 0) {
       log.info(
         "  Use 'azul diff <file>' to inspect, or 'azul push -s <file> -d <StudioPath>' to force the disk version in.",
+      );
+    }
+    for (const conflict of result.snapshotConflicts ?? []) {
+      log.warn(
+        `  CONFLICT: ${conflict.filePath} — disk and Studio hold different content since the last reconnect ` +
+          `(other version saved at ${conflict.quarantinePath ?? "?"}). Save the file to push disk's version, or copy the saved one back.`,
       );
     }
     return 1;

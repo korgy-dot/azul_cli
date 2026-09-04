@@ -39,10 +39,25 @@ export interface DirectionStamp {
   filePath: string;
 }
 
+/**
+ * One file the last snapshot could not reconcile: disk changed since the
+ * daemon last wrote it AND Studio holds different content.
+ */
+export interface SnapshotConflictState {
+  /** Path relative to the sync directory */
+  filePath: string;
+  /** Where the losing side's content was saved */
+  quarantinePath: string | null;
+  /** "preserved-disk": disk kept, Studio copy quarantined. "overwrote-disk": Studio won, disk copy backed up. */
+  resolution: "preserved-disk" | "overwrote-disk";
+  at: string;
+}
+
 export interface SyncSummary {
   trackedScripts: number;
   pendingPatches: { filePath: string; sentAt: string }[];
   failedPatches: { filePath: string; error: string; at: string }[];
+  snapshotConflicts: SnapshotConflictState[];
   lastDiskToStudio: DirectionStamp | null;
   lastStudioToDisk: DirectionStamp | null;
   recentEvents: SyncEvent[];
@@ -56,6 +71,8 @@ export class SyncStateTracker {
   private events: SyncEvent[] = [];
   private lastDiskToStudio: DirectionStamp | null = null;
   private lastStudioToDisk: DirectionStamp | null = null;
+  /** Unresolved conflicts from the most recent full snapshot, keyed by filePath */
+  private snapshotConflicts = new Map<string, SnapshotConflictState>();
 
   public event(kind: string, detail: string): void {
     this.events.push({ at: new Date().toISOString(), kind, detail });
@@ -75,6 +92,8 @@ export class SyncStateTracker {
       lastSyncedAt: at,
     });
     this.lastStudioToDisk = { at, filePath };
+    // Studio pushed fresh content for this file: the old conflict is moot
+    this.resolveConflict(filePath);
   }
 
   /** A disk change was sent to Studio; stays pending until the ack arrives */
@@ -108,6 +127,8 @@ export class SyncStateTracker {
       });
       this.lastDiskToStudio = { at, filePath: existing.filePath };
       this.event("patchApplied", existing.filePath);
+      // The disk version just landed in Studio: conflict resolved in disk's favor
+      this.resolveConflict(existing.filePath);
     } else {
       this.recordPatchFailed(guid, existing.filePath, error ?? "Studio rejected the patch");
     }
@@ -140,6 +161,41 @@ export class SyncStateTracker {
     this.event("fullSnapshot", `${scriptCount} scripts`);
   }
 
+  /** Replace the conflict list with what the latest snapshot found */
+  public setSnapshotConflicts(
+    conflicts: {
+      relPath: string;
+      quarantinePath: string | null;
+      resolution: "preserved-disk" | "overwrote-disk";
+    }[],
+  ): void {
+    this.snapshotConflicts.clear();
+    const at = new Date().toISOString();
+    for (const conflict of conflicts) {
+      this.snapshotConflicts.set(conflict.relPath, {
+        filePath: conflict.relPath,
+        quarantinePath: conflict.quarantinePath,
+        resolution: conflict.resolution,
+        at,
+      });
+      this.event(
+        "snapshotConflict",
+        `${conflict.relPath} (${conflict.resolution})`,
+      );
+    }
+  }
+
+  /** A later sync settled this file; stop reporting its snapshot conflict */
+  private resolveConflict(filePath: string): void {
+    if (this.snapshotConflicts.delete(filePath)) {
+      this.event("conflictResolved", filePath);
+    }
+  }
+
+  public getSnapshotConflicts(): SnapshotConflictState[] {
+    return [...this.snapshotConflicts.values()];
+  }
+
   public getPendingPatches(): FileSyncState[] {
     return [...this.files.values()].filter((f) => f.status === "pending");
   }
@@ -160,6 +216,7 @@ export class SyncStateTracker {
         error: f.error ?? "unknown",
         at: f.failedAt ?? "",
       })),
+      snapshotConflicts: this.getSnapshotConflicts(),
       lastDiskToStudio: this.lastDiskToStudio,
       lastStudioToDisk: this.lastStudioToDisk,
       recentEvents: this.events.slice(-SUMMARY_EVENT_COUNT),

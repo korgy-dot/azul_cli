@@ -16,6 +16,13 @@ interface SyncSummaryResponse {
   trackedScripts: number;
   pendingPatches: { filePath: string; sentAt: string }[];
   failedPatches: { filePath: string; error: string; at: string }[];
+  /** Absent when talking to an older daemon */
+  snapshotConflicts?: {
+    filePath: string;
+    quarantinePath: string | null;
+    resolution: "preserved-disk" | "overwrote-disk";
+    at: string;
+  }[];
   lastDiskToStudio: { at: string; filePath: string } | null;
   lastStudioToDisk: { at: string; filePath: string } | null;
   recentEvents: { at: string; kind: string; detail: string }[];
@@ -30,6 +37,8 @@ interface DaemonStatusResponse {
   sync?: SyncSummaryResponse;
   /** null when the plugin didn't answer (old plugin, hung Studio) */
   studio?: { drafts: string[]; pendingOutbound: number } | null;
+  /** Absent when talking to an older daemon */
+  play?: { connected: boolean; contexts?: string[] };
 }
 
 /**
@@ -64,9 +73,23 @@ export class StatusCommand {
       return 1;
     }
 
-    const remote = await this.queryDaemon(record.port);
+    // One failed probe is not proof the daemon is down: it may be busy with a
+    // large snapshot or sourcemap write. Retry once before declaring it
+    // unresponsive — a false "did not respond" teaches people to distrust
+    // status output.
+    let query = await this.queryDaemon(record.port);
+    let respondedOnRetry = false;
+    if (query.response === null) {
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      query = await this.queryDaemon(record.port);
+      respondedOnRetry = query.response !== null;
+    }
+    const remote = query.response;
+
     const failedCount = remote?.sync?.failedPatches.length ?? 0;
-    const healthy = (remote?.connected ?? false) && failedCount === 0;
+    const conflictCount = remote?.sync?.snapshotConflicts?.length ?? 0;
+    const healthy =
+      (remote?.connected ?? false) && failedCount === 0 && conflictCount === 0;
 
     if (this.options.json) {
       console.log(
@@ -79,6 +102,7 @@ export class StatusCommand {
             startedAt: record.startedAt,
             reachable: remote !== null,
             studioConnected: remote?.connected ?? null,
+            playConnected: remote?.play?.connected ?? null,
             sync: remote?.sync ?? null,
             studio: remote?.studio ?? null,
             others,
@@ -96,11 +120,17 @@ export class StatusCommand {
     );
 
     if (remote === null) {
-      log.error(
-        "  Registered, but it did not respond on its HTTP port. It may be starting up, stuck, or the process died without cleaning up the registry.",
-      );
+      const detail =
+        query.failure === "refused"
+          ? "Nothing is listening on its port — the process likely died without cleaning up the registry."
+          : "It accepted the connection but did not answer in time (twice) — it may be stuck or overloaded.";
+      log.error(`  Registered, but it did not respond on its HTTP port. ${detail}`);
       this.printOthers(others);
       return 1;
+    }
+
+    if (respondedOnRetry) {
+      log.info("  (first status probe timed out; the daemon answered on retry)");
     }
 
     if (remote.connected) {
@@ -108,6 +138,15 @@ export class StatusCommand {
     } else {
       log.warn(
         "  Studio is NOT connected. Open the project in Studio with the Azul plugin's Auto Connect enabled.",
+      );
+    }
+
+    if (remote.play?.connected) {
+      const contexts = remote.play.contexts ?? [];
+      log.success(
+        `  A playtest is connected (${contexts.join(" + ") || "unknown VM"}) — ` +
+          "'azul test', 'azul exec --play', and 'azul logs --follow' target it" +
+          (contexts.length > 1 ? "; pick a VM with --context server|client." : "."),
       );
     }
 
@@ -162,6 +201,25 @@ export class StatusCommand {
       );
     }
 
+    const conflicts = sync.snapshotConflicts ?? [];
+    if (conflicts.length > 0) {
+      log.error(
+        `    ${conflicts.length} UNRESOLVED SNAPSHOT CONFLICT(S) — the reconnect snapshot found these files changed on disk while Studio also holds different content:`,
+      );
+      for (const conflict of conflicts) {
+        const side =
+          conflict.resolution === "preserved-disk"
+            ? "disk kept, Studio's copy quarantined at"
+            : "Studio won, disk backup at";
+        log.error(
+          `      - ${conflict.filePath} (${formatAge(conflict.at)}; ${side} ${conflict.quarantinePath ?? "?"})`,
+        );
+      }
+      log.info(
+        "      Accept the disk version by saving/touching the file (it syncs to Studio), or accept Studio's by copying the quarantined file back.",
+      );
+    }
+
     if (remote.connected) {
       if (remote.studio) {
         if (remote.studio.pendingOutbound > 0) {
@@ -170,12 +228,18 @@ export class StatusCommand {
           );
         }
         if (remote.studio.drafts.length > 0) {
-          log.warn(
-            `    ${remote.studio.drafts.length} script(s) have uncommitted drafts in Studio — .Source reads (exec, running games) see stale content until they are committed:`,
+          // Error-level on purpose: drafts mean "in sync" and "the game runs
+          // this code" are different statements, and they are also the fuel
+          // for restart conflicts.
+          log.error(
+            `    ⚠ ${remote.studio.drafts.length} script(s) have UNCOMMITTED DRAFTS — exec scripts and the running game read the committed .Source and are running STALE code for these:`,
           );
           for (const draft of remote.studio.drafts) {
-            log.warn(`      - ${draft}`);
+            log.error(`      - ${draft}`);
           }
+          log.info(
+            "      Commit them with 'azul commit' (Team Create) or the Drafts widget; 'azul diff <file>' exits 3 when only the draft is stale.",
+          );
         } else {
           log.info("    drafts: none");
         }
@@ -197,7 +261,11 @@ export class StatusCommand {
     }
   }
 
-  private queryDaemon(port: number): Promise<DaemonStatusResponse | null> {
+  private queryDaemon(port: number): Promise<{
+    response: DaemonStatusResponse | null;
+    /** Why the probe failed, for a precise error message */
+    failure?: "refused" | "timeout" | "invalid";
+  }> {
     return new Promise((resolve) => {
       const req = http.get(
         // The daemon may spend up to ~2s asking the plugin for draft state,
@@ -208,9 +276,11 @@ export class StatusCommand {
           res.on("data", (chunk: Buffer) => chunks.push(chunk));
           res.on("end", () => {
             try {
-              resolve(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+              resolve({
+                response: JSON.parse(Buffer.concat(chunks).toString("utf8")),
+              });
             } catch {
-              resolve(null);
+              resolve({ response: null, failure: "invalid" });
             }
           });
         },
@@ -218,10 +288,10 @@ export class StatusCommand {
 
       req.on("timeout", () => {
         req.destroy();
-        resolve(null);
+        resolve({ response: null, failure: "timeout" });
       });
 
-      req.on("error", () => resolve(null));
+      req.on("error", () => resolve({ response: null, failure: "refused" }));
     });
   }
 }
