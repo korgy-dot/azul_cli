@@ -9,7 +9,7 @@
   },
   "scripts": {
     "build": "tsc",
-    "test": "npm run build && node --test dist/tests/daemon.test.js dist/tests/snapshot.test.js dist/tests/rojo.test.js dist/tests/property_loader.test.js dist/tests/pack.test.js dist/tests/exec.test.js dist/tests/observability.test.js dist/tests/conflict.test.js dist/tests/playtest.test.js dist/tests/agent_docs.test.js dist/tests/plugin.test.js",
+    "test": "npm run build && node --test dist/tests/daemon.test.js dist/tests/snapshot.test.js dist/tests/rojo.test.js dist/tests/property_loader.test.js dist/tests/pack.test.js dist/tests/exec.test.js dist/tests/observability.test.js dist/tests/conflict.test.js dist/tests/playtest.test.js dist/tests/agent_docs.test.js dist/tests/plugin.test.js dist/tests/shot.test.js",
     "dev": "tsx watch src/index.ts",
     "start": "node dist/index.js",
     "clean": "rimraf dist",

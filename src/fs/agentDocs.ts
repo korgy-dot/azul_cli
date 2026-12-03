@@ -230,6 +230,12 @@ to describe the screen.
 - Output defaults to \`.azul/shots/\`; \`-o file.png\` overrides.
 - \`--target\` needs the daemon + edit session (it drives the camera through
   exec). A plain \`azul shot\` needs only Studio to be open.
+- Works on Windows and on Linux (Studio via Vinegar or Quadra). With
+  \`grim\` 1.5+ on Hyprland or Sway 1.11+, Studio may be behind other windows
+  or on another workspace; elsewhere (KDE, GNOME, X11) the window is read
+  through X11 and should be visible. With several Studios open, the one
+  connected to this project's daemon is captured; \`--window <title>\`
+  overrides.
 
 ## Other commands
 

@@ -5,6 +5,7 @@ import { log } from "./util/log.js";
 import { config } from "./config.js";
 import { daemonRequest, resolveDaemonTarget } from "./util/daemonHttp.js";
 import type { ExecResult } from "./ipc/messages.js";
+import { captureStudioWindowLinux } from "./shotLinux.js";
 
 export interface ShotCommandOptions {
   /** Where to write the PNG (default: .azul/shots/shot-<timestamp>.png) */
@@ -49,9 +50,9 @@ export class ShotCommand {
   constructor(private readonly options: ShotCommandOptions = {}) {}
 
   public async run(): Promise<number> {
-    if (process.platform !== "win32") {
+    if (process.platform !== "win32" && process.platform !== "linux") {
       log.error(
-        "azul shot currently supports Windows only (captures the Studio window via the Win32 API).",
+        "azul shot supports Windows and Linux only.",
       );
       return 2;
     }
@@ -97,7 +98,11 @@ export class ShotCommand {
         if (!restoreCamera) restoreCamera = framed.restore;
 
         // Give Studio a moment to render the new camera position
-        await new Promise((resolve) => setTimeout(resolve, 400));
+        // Linux: a hidden XWayland window presents on a fallback timer of
+        // up to a second, so wait past it or the shot shows the old camera.
+        await new Promise((resolve) =>
+          setTimeout(resolve, process.platform === "linux" ? 1200 : 400),
+        );
 
         const safeName = target.replace(/[^A-Za-z0-9_.-]/g, "_");
         const outputPath = path.resolve(
@@ -122,7 +127,14 @@ export class ShotCommand {
     targetLabel: string | null,
   ): Promise<number> {
     fs.mkdirSync(path.dirname(outputPath), { recursive: true });
-    const result = await this.captureWindow(outputPath, this.options.window);
+    const result =
+      process.platform === "linux"
+        ? await captureStudioWindowLinux(
+            outputPath,
+            this.options.window,
+            resolveDaemonTarget(this.options.explicitPort).port,
+          )
+        : await this.captureWindow(outputPath, this.options.window);
     if (!result.ok) {
       log.error(result.error);
       return 2;

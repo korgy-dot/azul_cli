@@ -21,10 +21,18 @@ as well as from a repo checkout. It writes `AzulCompanionPlugin.rbxmx` into:
 | --- | --- |
 | Windows | `%LOCALAPPDATA%\Roblox\Plugins` |
 | macOS | `~/Documents/Roblox/Plugins` |
+| Linux, Windows build on Wine/Proton (Vinegar) | `<prefix>/drive_c/users/<user>/AppData/Local/Roblox/Plugins` |
+| Linux, macOS build on Rosemary (Quadra) | `<prefix>/root/Users/<user>/Documents/Roblox/Plugins` |
+
+On Linux the default prefixes are searched: Vinegar (native and Flatpak),
+`~/.wine`, `$WINEPREFIX`, Steam's Proton prefixes, and Quadra's and
+Rosemary's own prefixes. `<user>` is the
+profile Studio wrote to (`steamuser` under Proton). If more than one install
+is found, `install` asks which one to use. Anything relocated can pass
+`--plugin-dir <dir>`.
 
 To produce the model file without installing it — for CI, inspection, or to
-place it yourself — use `azul plugin build`, optionally with `-o <file>`. On
-Linux (where Studio isn't native) `install` needs an explicit `--plugin-dir`.
+place it yourself — use `azul plugin build`, optionally with `-o <file>`.
 
 ### Method 1: Automatic via Roblox Marketplace
 

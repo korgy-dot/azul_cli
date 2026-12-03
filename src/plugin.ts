@@ -5,6 +5,7 @@ import { fileURLToPath } from "node:url";
 import { SnapshotBuilder } from "./snapshot.js";
 import { buildRbxmx } from "./rbxmx.js";
 import { log } from "./util/log.js";
+import { prompt } from "./util/prompt.js";
 import type { InstanceData } from "./ipc/messages.js";
 
 /**
@@ -34,24 +35,117 @@ export interface PluginCommandOptions {
   buildOnly?: boolean;
 }
 
+/** A Roblox Studio install and the plugins folder it reads. */
+export interface StudioInstall {
+  label: string;
+  pluginsDir: string;
+}
+
+function subdirs(dir: string): string[] {
+  try {
+    return fs
+      .readdirSync(dir, { withFileTypes: true })
+      .filter((entry) => entry.isDirectory())
+      .map((entry) => path.join(dir, entry.name));
+  } catch {
+    return [];
+  }
+}
+
 /**
- * The local Roblox Studio plugins directory.
+ * Every Studio install found in its default location.
  *
- * Studio only reads a fixed location per platform. Linux has no native Studio,
- * so there is nothing sensible to guess.
+ * Windows and macOS have one fixed folder. Linux has no native Studio; it
+ * runs the Windows build on Wine (or Proton, Valve's Wine fork), usually
+ * through the Vinegar launcher, or the macOS build on Rosemary through the
+ * Quadra launcher. Either keeps that platform's folder inside its prefix,
+ * under whichever user profile Studio has written to: Proton names its user
+ * "steamuser", plain Wine uses the Linux user name.
+ * Only prefixes Studio has already run in count. Relocated prefixes are not
+ * searched; `--plugin-dir` covers those.
  */
-export function getStudioPluginsDir(): string | null {
-  if (process.platform === "win32") {
+export function findStudioInstalls(
+  home = os.homedir(),
+  platform: string = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): StudioInstall[] {
+  if (platform === "win32") {
     const localAppData =
-      process.env.LOCALAPPDATA ?? path.join(os.homedir(), "AppData", "Local");
-    return path.join(localAppData, "Roblox", "Plugins");
+      env.LOCALAPPDATA ?? path.join(home, "AppData", "Local");
+    return [
+      {
+        label: "Roblox Studio",
+        pluginsDir: path.join(localAppData, "Roblox", "Plugins"),
+      },
+    ];
   }
-
-  if (process.platform === "darwin") {
-    return path.join(os.homedir(), "Documents", "Roblox", "Plugins");
+  if (platform === "darwin") {
+    return [
+      {
+        label: "Roblox Studio",
+        pluginsDir: path.join(home, "Documents", "Roblox", "Plugins"),
+      },
+    ];
   }
+  if (platform !== "linux") return [];
 
-  return null;
+  const data = env.XDG_DATA_HOME ?? path.join(home, ".local", "share");
+  const flatpak = (id: string) => path.join(home, ".var", "app", id, "data");
+  const steam = (root: string) =>
+    subdirs(path.join(root, "Steam", "steamapps", "compatdata")).map(
+      (dir): [string, string] => [
+        `Proton (Steam app ${path.basename(dir)})`,
+        path.join(dir, "pfx"),
+      ],
+    );
+
+  // [label, prefix, profiles directory, Roblox folder inside a profile]
+  const wine = ["drive_c/users", "AppData/Local/Roblox"];
+  const rosemary = ["root/Users", "Documents/Roblox"];
+  const prefixes: [string, string, string[]][] = [
+    ["Wine ($WINEPREFIX)", env.WINEPREFIX ?? "", wine],
+    ["Vinegar", path.join(data, "vinegar/prefixes/studio"), wine],
+    ["Vinegar (old layout)", path.join(data, "vinegar/prefix"), wine],
+    [
+      "Vinegar (Flatpak)",
+      path.join(flatpak("org.vinegarhq.Vinegar"), "vinegar/prefixes/studio"),
+      wine,
+    ],
+    ["Wine (~/.wine)", path.join(home, ".wine"), wine],
+    ...[...steam(data), ...steam(flatpak("com.valvesoftware.Steam"))].map(
+      ([label, prefix]): [string, string, string[]] => [label, prefix, wine],
+    ),
+    ["Quadra", path.join(data, "quadra/prefix"), rosemary],
+    ["Rosemary", path.join(data, "quadrahq/rosemary/prefix"), rosemary],
+    [
+      "Quadra (Flatpak)",
+      path.join(flatpak("org.quadrahq.Quadra"), "quadra/prefix"),
+      rosemary,
+    ],
+  ];
+
+  const installs = new Map<string, StudioInstall>();
+  for (const [label, prefix, [profiles, roblox]] of prefixes) {
+    if (!prefix) continue;
+    // The profile that already has plugins wins, then Proton's user
+    const rank = (dir: string) =>
+      fs.existsSync(path.join(dir, "Plugins"))
+        ? 0
+        : dir.includes("steamuser")
+          ? 1
+          : 2;
+    const [robloxDir] = subdirs(path.join(prefix, profiles))
+      .map((profile) => path.join(profile, roblox))
+      .filter((dir) => fs.existsSync(dir))
+      .sort((a, b) => rank(a) - rank(b));
+    if (!robloxDir) continue;
+    // $WINEPREFIX often is one of the defaults: list each folder once
+    const key = fs.realpathSync(robloxDir);
+    if (!installs.has(key)) {
+      installs.set(key, { label, pluginsDir: path.join(robloxDir, "Plugins") });
+    }
+  }
+  return [...installs.values()];
 }
 
 /**
@@ -139,7 +233,7 @@ export class PluginCommand {
 
     const model = buildRbxmx(instances);
 
-    const outputPath = this.resolveOutputPath();
+    const outputPath = await this.resolveOutputPath();
     if (!outputPath) {
       return 1;
     }
@@ -173,7 +267,7 @@ export class PluginCommand {
   }
 
   /** Decide where the model goes, reporting clearly when we cannot */
-  private resolveOutputPath(): string | null {
+  private async resolveOutputPath(): Promise<string | null> {
     if (this.options.output) {
       return path.resolve(this.options.output);
     }
@@ -182,20 +276,39 @@ export class PluginCommand {
       return path.resolve(PLUGIN_FILE_NAME);
     }
 
-    const pluginDir = this.options.pluginDir
-      ? path.resolve(this.options.pluginDir)
-      : getStudioPluginsDir();
-
-    if (!pluginDir) {
-      log.error(
-        `Roblox Studio's plugins folder is only known on Windows and macOS (this is ${process.platform}).`,
-      );
-      log.info(
-        "Use 'azul plugin build' to produce the .rbxmx, or pass --plugin-dir <dir>.",
-      );
-      return null;
+    if (this.options.pluginDir) {
+      return path.join(path.resolve(this.options.pluginDir), PLUGIN_FILE_NAME);
     }
 
-    return path.join(pluginDir, PLUGIN_FILE_NAME);
+    const installs = findStudioInstalls();
+    if (installs.length === 1) {
+      return path.join(installs[0].pluginsDir, PLUGIN_FILE_NAME);
+    }
+
+    if (installs.length === 0) {
+      log.error(
+        process.platform === "linux"
+          ? "No Roblox Studio install found in the default Vinegar, Quadra, Wine or Steam Proton locations (Studio must have been run once)."
+          : `Roblox Studio's plugins folder is not known on ${process.platform}.`,
+      );
+    } else {
+      log.info("Found several Roblox Studio installs:");
+      installs.forEach((install, index) =>
+        log.info(`  ${index + 1}) ${install.label}: ${install.pluginsDir}`),
+      );
+      // Asking needs a terminal; scripts must say which one
+      while (process.stdin.isTTY) {
+        const answer = Number(
+          await prompt.getInput(`Install into which? [1-${installs.length}]`),
+        );
+        const chosen = installs[answer - 1];
+        if (chosen) return path.join(chosen.pluginsDir, PLUGIN_FILE_NAME);
+      }
+      log.error("Several installs and no terminal to ask on.");
+    }
+    log.info(
+      "Use 'azul plugin build' to produce the .rbxmx, or pass --plugin-dir <dir>.",
+    );
+    return null;
   }
 }
