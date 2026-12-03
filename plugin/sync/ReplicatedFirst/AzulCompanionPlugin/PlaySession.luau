@@ -164,7 +164,10 @@ function PlaySession.start(pluginInstance: Plugin?)
 		return false
 	end
 
-	-- Candidate URLs, most reliable first
+	-- Candidate URLs, most reliable first. The last-URL setting is keyed by place:
+	-- plugin settings are shared by every open Studio, so an unkeyed value made
+	-- all playtests dial whichever daemon handshaked last.
+	-- shortcut: two unpublished places (PlaceId 0) still share a key, upgrade to a DataModel marker if that matters
 	local candidates: { string } = {}
 	local function addCandidate(url: any)
 		if type(url) == "string" and url ~= "" and not table.find(candidates, url) then
@@ -172,7 +175,7 @@ function PlaySession.start(pluginInstance: Plugin?)
 		end
 	end
 	if pluginInstance then
-		pcall(function() addCandidate(pluginInstance:GetSetting("AZUL_LAST_WS_URL")) end)
+		pcall(function() addCandidate(pluginInstance:GetSetting(`AZUL_LAST_WS_URL_{game.PlaceId}`)) end)
 	end
 	addCandidate(Config.WS_URL)
 	addCandidate("ws://localhost:8080")
