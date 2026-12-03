@@ -225,7 +225,16 @@ function ScriptRunner.run(source: string | ModuleScript, chunkName: string?, arg
 
 	local fn, compileError = compileChunk(source, chunkName or "azul-exec")
 	if not fn then
+		-- A ModuleScript's syntax error only reaches the log (deferred, see below)
+		task.wait()
+		task.wait()
 		logConnection:Disconnect()
+		for _, entry in ipairs(logs) do
+			if entry.level == "error" and string.find(entry.message, chunkName or "azul-exec", 1, true) then
+				compileError = entry.message
+				break
+			end
+		end
 		return {
 			success = false,
 			error = `Compile error: {tostring(compileError)}`,
