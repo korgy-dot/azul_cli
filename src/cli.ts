@@ -139,6 +139,7 @@ ${c.bold}Test Options:${c.reset}
   --wait                    Wait for a playtest session to connect before running
   --edit                    Force edit-mode execution (no running game/player)
   --context <vm>            Which playtest VM runs the tests: server (default) or client
+  --plugin-context          In a playtest: run as the plugin instead of in the game's script context
   --test-root <path>        Studio dot-path holding test ModuleScripts (default: ServerStorage.AzulTests)
   --timeout <seconds>       Wait/run budget (default: 120)
   --json                    Print the full test report as JSON
@@ -537,6 +538,7 @@ if (parsedArgs.command === "test") {
     wait: parsedArgs.wait,
     edit: parsedArgs.edit,
     context: parsedArgs.context,
+    pluginContext: parsedArgs.pluginContext,
     timeoutSeconds: parsedArgs.timeout,
     json: parsedArgs.json,
     explicitPort: parsedArgs.port,

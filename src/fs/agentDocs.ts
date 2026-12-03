@@ -25,7 +25,7 @@ const BLOCK_START = "<!-- azul:generated:start -->";
 const BLOCK_END = "<!-- azul:generated:end -->";
 
 /** Bumped when the generated block changes, so stale docs are refreshed */
-const DOC_VERSION = 9;
+const DOC_VERSION = 10;
 
 export interface AgentDocsResult {
   azulMdChanged: boolean;
@@ -208,7 +208,7 @@ then edit the file on disk).
   are the game's. So \`azul exec --play -e "return require(game.ReplicatedStorage.MobService).spawn()"\`
   acts on the running game. The price is game-script permissions: no
   \`loadstring\`, no writing \`Script.Source\`, no CoreGui. For those, pass
-  \`--plugin-context\` — it runs as the plugin instead (same DataModel, but
+  \`--plugin-context\` (on \`exec --play\` or \`test\`) — it runs as the plugin instead (same DataModel, but
   \`require()\` yields separate module copies and a separate \`_G\`). Modules
   required inside an Actor live in that Actor's VM and are not reachable
   either way.
