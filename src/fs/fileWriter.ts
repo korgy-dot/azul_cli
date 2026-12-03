@@ -115,7 +115,12 @@ export class FileWriter {
       (a, b) => a.length - b.length,
     );
     for (const dir of sortedDirs) {
-      this.ensureDirectory(dir);
+      try {
+        this.ensureDirectory(dir);
+      } catch (error) {
+        // The writes below fail and are reported per file
+        log.error(`Failed to create directory ${dir}:`, error);
+      }
     }
 
     for (const { node, filePath } of writes) {
@@ -278,11 +283,9 @@ export class FileWriter {
     const previousPath = existingMapping?.filePath;
     const pathChanged = previousPath && previousPath !== filePath;
 
-    // Ensure directory exists
-    this.ensureDirectory(dirPath);
-
-    // Write file
     try {
+      // Inside the try: mkdir throws on over-long or file-shadowed paths
+      this.ensureDirectory(dirPath);
       fs.writeFileSync(filePath, node.source, "utf-8");
       this.manifest.recordWrite(filePath, node.source);
 

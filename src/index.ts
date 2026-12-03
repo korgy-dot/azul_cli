@@ -182,7 +182,13 @@ export class SyncDaemon {
       this.batchDepth += 1;
       try {
         for (const payload of message.messages) {
-          this.handleStudioMessage(payload);
+          // One bad instance must not drop the rest of the batch: every
+          // message skipped here is a file left out of sync.
+          try {
+            this.handleStudioMessage(payload);
+          } catch (error) {
+            log.error(`Failed to handle ${payload?.type} in batch:`, error);
+          }
         }
       } finally {
         this.batchDepth -= 1;
@@ -1362,9 +1368,16 @@ export class SyncDaemon {
     // If the node is already gone (e.g., child deletes after parent delete), fall back to full cleanup
     if (!node) {
       log.debug(`Delete ignored for unknown guid: ${guid}`);
-      this.fileWriter.deleteScript(guid);
-      // this.regenerateSourcemap();
-      this.fileWriter.cleanupEmptyDirectories();
+      // Deleting a model reports every descendant after the parent already
+      // took them out: nothing is removed here, so nothing can have emptied.
+      // Sweeping the whole sync dir per such delete made big deletes crawl.
+      if (this.fileWriter.deleteScript(guid)) {
+        if (this.batchDepth > 0) {
+          this.batchNeedsDirCleanup = true;
+        } else {
+          this.fileWriter.cleanupEmptyDirectories();
+        }
+      }
       return;
     }
 

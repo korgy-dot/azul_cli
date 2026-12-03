@@ -443,3 +443,30 @@ test("new returns 503 without Studio and rejects a bad path", async () => {
     fs.rmSync(env.tmp, { recursive: true, force: true });
   }
 });
+
+test("snapshotChunk slices are reassembled into one snapshot", async () => {
+  const env = await startDaemon();
+  let studio: WebSocket | undefined;
+  try {
+    studio = await connectFakeStudio(env.port, (message, send) => {
+      if (message.type === "requestSnapshot") {
+        assert.equal(message.chunked, true, "daemon advertises chunk support");
+        send({ type: "snapshotChunk", data: SNAPSHOT.slice(0, 1), final: false });
+        send({ type: "snapshotChunk", data: SNAPSHOT.slice(1), final: true });
+      }
+    });
+    studio.send(JSON.stringify({ type: "handshakeStudio" }));
+
+    await waitFor(
+      () => (env.daemon as any).tree.getAllNodes().size >= SNAPSHOT.length,
+    );
+    for (const instance of SNAPSHOT) {
+      assert.ok((env.daemon as any).tree.getNode(instance.guid), instance.guid);
+    }
+  } finally {
+    studio?.close();
+    await env.daemon.stop();
+    env.restore();
+    fs.rmSync(env.tmp, { recursive: true, force: true });
+  }
+});

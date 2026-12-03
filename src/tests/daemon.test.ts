@@ -6,6 +6,7 @@ import path from "node:path";
 
 import { SyncDaemon } from "../index.js";
 import { config } from "../config.js";
+import { TreeManager } from "../fs/treeManager.js";
 
 function makeTempDir(prefix = "azul-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -360,4 +361,38 @@ test("deleted removes files and updates sourcemap", async () => {
     config.projectRoot = prevProjectRoot;
     fs.rmSync(tmp, { recursive: true, force: true });
   }
+});
+
+test("out-of-order and stale-parent updates never corrupt the tree", () => {
+  const tree = new TreeManager();
+  const inst = (guid: string, treePath: string[], parentGuid: string) => ({
+    guid,
+    className: "Folder" as const,
+    name: treePath[treePath.length - 1],
+    path: treePath,
+    parentGuid,
+  });
+
+  tree.applyFullSnapshot([
+    inst("svc", ["ReplicatedStorage"], "root"),
+    inst("orig", ["ReplicatedStorage", "Model"], "svc"),
+    inst("origChild", ["ReplicatedStorage", "Model", "Child"], "orig"),
+  ]);
+
+  // Duplicated model: the copy's child arrives before the copy itself. It
+  // must wait for its real parent, not attach to the same-named original.
+  tree.updateInstance(inst("copyChild", ["ReplicatedStorage", "Model", "Child"], "copy"));
+  assert.equal(tree.getNode("copyChild")!.parent, undefined);
+  tree.updateInstance(inst("copy", ["ReplicatedStorage", "Model"], "svc"));
+  assert.equal(tree.getNode("copyChild")!.parent?.guid, "copy");
+  assert.equal(tree.getNode("orig")!.children.size, 1);
+
+  // Stale link: the daemon still thinks origChild is under orig when orig is
+  // moved beneath it. Before the fix this closed a cycle and hung the daemon.
+  tree.updateInstance(
+    inst("orig", ["ReplicatedStorage", "Model", "Child", "Model"], "origChild"),
+  );
+  assert.equal(tree.getNode("orig")!.parent?.guid, "origChild");
+  assert.equal(tree.getNode("origChild")!.parent, undefined);
+  assert.deepEqual(tree.getDescendantScripts("orig"), []);
 });

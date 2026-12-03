@@ -22,6 +22,8 @@ export class TreeManager {
   private nodes: Map<string, TreeNode> = new Map();
   private pathIndex: Map<string, Set<TreeNode>> = new Map(); // pathKey → TreeNodes (same name siblings supported)
   private root: TreeNode | null = null;
+  /** Nodes whose parent has not arrived yet, keyed by the parent GUID they wait for */
+  private orphans: Map<string, Set<TreeNode>> = new Map();
 
   private pathKey(path: string[]): string {
     return path.join("\u0000");
@@ -142,6 +144,25 @@ export class TreeManager {
 
     this.nodes.set(instance.guid, node);
     this.reparentNode(node, instance.path, incomingParentGuid);
+
+    // Studio sends a big import in no particular order: children that arrived
+    // before this node have been waiting for it.
+    const waiting = this.orphans.get(node.guid);
+    if (waiting) {
+      this.orphans.delete(node.guid);
+      for (const orphan of waiting) {
+        if (
+          orphan !== node &&
+          !orphan.parent &&
+          orphan.parentGuid === node.guid &&
+          this.nodes.get(orphan.guid) === orphan
+        ) {
+          this.unregisterSubtree(orphan);
+          this.attach(node, orphan);
+        }
+      }
+    }
+
     this.recalculateChildPaths(node);
     this.registerSubtree(node);
 
@@ -164,6 +185,7 @@ export class TreeManager {
     // Clear existing tree
     this.nodes.clear();
     this.pathIndex.clear();
+    this.orphans.clear();
     this.root = null;
 
     // First pass: create all nodes
@@ -239,8 +261,9 @@ export class TreeManager {
   private recalculateChildPaths(node: TreeNode): void {
     const queue: TreeNode[] = [...node.children.values()];
 
-    while (queue.length > 0) {
-      const child = queue.shift()!;
+    // Index walk: shift() is O(n) per call on a large subtree
+    for (let i = 0; i < queue.length; i++) {
+      const child = queue[i];
       child.path = [...child.parent!.path, child.name];
 
       for (const grandchild of child.children.values()) {
@@ -413,19 +436,45 @@ export class TreeManager {
           this.addToPathIndex(this.root);
         }
         parent = this.root;
-      } else {
+      } else if (!parentGuid) {
+        // Only legacy plugins omit the parent GUID. When one was given but is
+        // not known yet, a path guess can only hit a same-named sibling (e.g.
+        // the original of a duplicated model) — the wrong parent.
         const parentPath = path.slice(0, -1);
         parent = this.findNodeByPath(parentPath);
       }
     }
 
-    if (parent) {
-      parent.children.set(node.guid, node);
-      node.parent = parent;
-      node.parentGuid = parent.guid;
+    if (parent && parent !== node) {
+      this.attach(parent, node);
     } else {
+      node.parent = undefined;
+      if (parentGuid && parentGuid !== node.guid) {
+        const waiting = this.orphans.get(parentGuid) ?? new Set<TreeNode>();
+        waiting.add(node);
+        this.orphans.set(parentGuid, waiting);
+      }
       log.debug(`Parent not found for re-parenting: ${path.join("/")}`);
     }
+  }
+
+  /**
+   * Link node under parent. If a stale link left parent inside node's own
+   * subtree, cut it first: a cycle makes every subtree walk spin forever.
+   * The cut node is re-linked when its own update arrives.
+   */
+  private attach(parent: TreeNode, node: TreeNode): void {
+    for (let a: TreeNode | undefined = parent; a; a = a.parent) {
+      if (a.parent === node) {
+        node.children.delete(a.guid);
+        a.parent = undefined;
+        break;
+      }
+    }
+
+    parent.children.set(node.guid, node);
+    node.parent = parent;
+    node.parentGuid = parent.guid;
   }
 
   /**
