@@ -37,8 +37,8 @@ const MAX_DIFF_LINES = 200;
  *   0 = in sync (disk, editor, and committed .Source all match)
  *   1 = out of sync (disk differs from the Studio editor — sync problem)
  *   2 = error (no daemon, target not found or ambiguous, missing source)
- *   3 = editor synced, committed stale (disk matches the editor but the
- *       script has an uncommitted draft; exec and running games see old code)
+ *   3 = editor synced, uncommitted draft (disk matches the editor; local
+ *       playtests run the draft, only .Source reads/Team Test/publish don't)
  */
 export class DiffCommand {
   constructor(private readonly options: DiffCommandOptions = {}) {}
@@ -133,8 +133,7 @@ export class DiffCommand {
     if (result.studio.hasDraft) {
       log.warn(
         "  Studio has an UNCOMMITTED DRAFT for this script: the editor text and the committed .Source differ. " +
-          "Anything reading .Source (exec scripts, running games) sees the committed version, not the draft. " +
-          "Commit the draft in Studio (Drafts widget) to resolve.",
+          "Local playtests run the draft; only code reading the .Source property, Team Test and the published game see the committed version.",
       );
     }
 
@@ -150,8 +149,8 @@ export class DiffCommand {
       log.success("  Disk matches the Studio editor (sync is working).");
       if (committed !== null) {
         log.warn(
-          "  EDITOR SYNCED, COMMITTED STALE (exit 3): the committed .Source is the draft above. " +
-            "Run 'azul commit' (Team Create) or commit via the Drafts widget. Diff vs committed:",
+          "  EDITOR SYNCED, UNCOMMITTED DRAFT (exit 3): sync is fine and local playtests run this code. " +
+            "Diff vs committed:",
         );
         this.printDiff(committed, disk!, "committed", "disk");
       }

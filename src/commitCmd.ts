@@ -19,10 +19,9 @@ interface CommitResponse {
  * `azul commit [name...]`: commit uncommitted Studio script drafts from the
  * CLI.
  *
- * Azul syncs the *editor* text, but exec scripts and running games read the
- * *committed* `.Source` — an uncommitted draft means "in sync" and "the game
- * runs this code" are different statements. This closes the last manual step
- * (clicking the Drafts widget) in the edit → sync → run loop. Only works in
+ * Azul syncs the *editor* text, and local playtests run it. The *committed*
+ * `.Source` is what `.Source` reads, Team Test and publishing see, so this is
+ * only needed to ship a draft to collaborators or a Team Test. Only works in
  * Team Create sessions, because that is where DraftsService exists; elsewhere
  * commit through the editor.
  *
