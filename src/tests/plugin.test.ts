@@ -6,7 +6,12 @@ import path from "node:path";
 
 import { buildRbxmx } from "../rbxmx.js";
 import { SnapshotBuilder } from "../snapshot.js";
-import { PluginCommand, findPluginSource, PLUGIN_FILE_NAME } from "../plugin.js";
+import {
+  PluginCommand,
+  findPluginSource,
+  findStudioInstalls,
+  PLUGIN_FILE_NAME,
+} from "../plugin.js";
 
 function makeTempDir(prefix = "azul-plugin-test-") {
   return fs.mkdtempSync(path.join(os.tmpdir(), prefix));
@@ -188,4 +193,56 @@ test("plugin build fails cleanly on a bad source path", async () => {
   }).run();
 
   assert.strictEqual(exitCode, 1, "missing source exits non-zero");
+});
+
+test("findStudioInstalls finds each default Linux install once", () => {
+  const home = makeTempDir("azul-installs-test-");
+  const data = path.join(home, ".local", "share");
+  const vinegar = path.join(data, "vinegar", "prefixes", "studio");
+  const wineRoblox = (prefix: string, user: string) =>
+    path.join(prefix, "drive_c", "users", user, "AppData", "Local", "Roblox");
+  const find = (env: NodeJS.ProcessEnv = {}) =>
+    findStudioInstalls(home, "linux", env);
+  try {
+    assert.deepEqual(find(), [], "nothing installed");
+
+    // A prefix Studio never ran in has profiles but no Roblox folder
+    fs.mkdirSync(path.join(home, ".wine", "drive_c", "users", "zel"), {
+      recursive: true,
+    });
+    assert.deepEqual(find(), []);
+
+    // Vinegar on Wine wrote to the Linux user; later Proton to steamuser,
+    // which wins once it is the one holding plugins
+    fs.mkdirSync(wineRoblox(vinegar, "zel"), { recursive: true });
+    fs.mkdirSync(wineRoblox(vinegar, "steamuser"), { recursive: true });
+    fs.mkdirSync(path.join(wineRoblox(vinegar, "zel"), "Plugins"));
+    assert.deepEqual(find(), [
+      {
+        label: "Vinegar",
+        pluginsDir: path.join(wineRoblox(vinegar, "zel"), "Plugins"),
+      },
+    ]);
+    fs.rmdirSync(path.join(wineRoblox(vinegar, "zel"), "Plugins"));
+    assert.equal(
+      find()[0].pluginsDir,
+      path.join(wineRoblox(vinegar, "steamuser"), "Plugins"),
+    );
+
+    // $WINEPREFIX pointing at Vinegar's prefix is not a second install
+    assert.equal(find({ WINEPREFIX: vinegar }).length, 1);
+
+    // Quadra runs the macOS Studio on Rosemary; a Steam Proton prefix is found by id
+    const quadra = path.join(data, "quadra/prefix/root/Users/zel/Documents/Roblox");
+    const proton = path.join(data, "Steam/steamapps/compatdata/123/pfx");
+    fs.mkdirSync(quadra, { recursive: true });
+    fs.mkdirSync(wineRoblox(proton, "steamuser"), { recursive: true });
+    assert.deepEqual(
+      find().map((install) => install.label),
+      ["Vinegar", "Proton (Steam app 123)", "Quadra"],
+    );
+    assert.equal(find()[2].pluginsDir, path.join(quadra, "Plugins"));
+  } finally {
+    fs.rmSync(home, { recursive: true, force: true });
+  }
 });
