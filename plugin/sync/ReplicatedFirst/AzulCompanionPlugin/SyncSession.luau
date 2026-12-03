@@ -608,7 +608,7 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 			self:debugPrint("Handshake implicitly satisfied by daemon message")
 			-- Remember the URL that actually worked, so the playtest bridge
 			-- (which cannot rely on unsaved settings) dials the same daemon.
-			pcall(function() self.plugin:SetSetting("AZUL_LAST_WS_URL", self.config.WS_URL) end)
+			pcall(function() self.plugin:SetSetting(`AZUL_LAST_WS_URL_{game.PlaceId}`, self.config.WS_URL) end)
 			if self.ui then self.ui:UpdateHandshakeState(true) end
 			if self._handshakeBindable then pcall(function() self._handshakeBindable:Fire() end) end
 		end
@@ -1017,7 +1017,7 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 				self.handshakeComplete = true
 				self:debugPrint("Handshake acknowledged by daemon")
 				self:infoPrint("Handshake with Daemon successful")
-				pcall(function() self.plugin:SetSetting("AZUL_LAST_WS_URL", self.config.WS_URL) end)
+				pcall(function() self.plugin:SetSetting(`AZUL_LAST_WS_URL_{game.PlaceId}`, self.config.WS_URL) end)
 				sendDaemonConfig()
 				if self.ui then self.ui:UpdateHandshakeState(true) end
 				if self._handshakeBindable then pcall(function() self._handshakeBindable:Fire() end) end
