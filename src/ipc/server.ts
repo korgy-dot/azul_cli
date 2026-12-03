@@ -2,7 +2,7 @@ import { WebSocketServer, WebSocket } from "ws";
 import { config } from "../config.js";
 import { log } from "../util/log.js";
 import type { StudioMessage, DaemonMessage } from "./messages.js";
-import type { SnapshotRequestOptions } from "./messages.js";
+import type { InstanceData, SnapshotRequestOptions } from "./messages.js";
 import type { Server as HttpServer } from "http";
 
 /** Which session a message came from. "pending" = socket that has not handshaken yet. */
@@ -90,7 +90,7 @@ export class IPCServer {
         if (this.requestSnapshotOnConnect) {
           setTimeout(() => {
             if (this.client === ws) {
-              this.send({ type: "requestSnapshot" });
+              this.requestSnapshot();
             }
           }, 100);
         }
@@ -118,10 +118,30 @@ export class IPCServer {
         adoptAsEdit();
       }
 
+      // Chunks of an in-flight snapshot (see requestSnapshot)
+      let snapshotParts: InstanceData[] = [];
+
       ws.on("message", (data) => {
+        let message: StudioMessage;
         try {
-          const message: StudioMessage = JSON.parse(data.toString());
+          message = JSON.parse(data.toString());
+        } catch (error) {
+          log.error("Failed to parse message:", error);
+          this.sendTo(ws, { type: "error", message: "Invalid JSON message" });
+          return;
+        }
+
+        try {
           log.debug(`Received: ${message.type}`);
+
+          if (message.type === "snapshotChunk") {
+            for (const instance of message.data) {
+              snapshotParts.push(instance);
+            }
+            if (!message.final) return;
+            message = { type: "fullSnapshot", data: snapshotParts };
+            snapshotParts = [];
+          }
 
           if (message.type === "handshakeStudio") {
             if (message.mode === "play") {
@@ -157,8 +177,12 @@ export class IPCServer {
             this.messageHandler(message, role);
           }
         } catch (error) {
-          log.error("Failed to parse message:", error);
-          this.sendError("Invalid JSON message");
+          // The JSON was fine; the handler threw. Say so, with the real error.
+          log.error(`Failed to handle ${message.type} message:`, error);
+          this.sendTo(ws, {
+            type: "error",
+            message: `Daemon failed to handle ${message.type}: ${error instanceof Error ? error.message : String(error)}`,
+          });
         }
       });
 
@@ -325,12 +349,17 @@ export class IPCServer {
   }
 
   /**
-   * Request a full snapshot from Studio
+   * Request a full snapshot from Studio.
+   *
+   * `chunked` tells the plugin it may answer with snapshotChunk messages
+   * instead of one fullSnapshot frame: a large place is hundreds of MB as a
+   * single frame, which hits maxPayload and costs GBs of transient memory.
    */
   public requestSnapshot(options?: SnapshotRequestOptions): boolean {
     return this.send({
       type: "requestSnapshot",
       options,
+      chunked: true,
     });
   }
 

@@ -54,6 +54,7 @@ export type SyncSession = {
 	serviceSet: { [string]: boolean },
 	listenerAttachedInstances: { [Instance]: boolean },
 	handshakeComplete: boolean,
+	daemonAcceptsChunks: boolean,
 
 	-- Methods
 	startSync: (self: SyncSession, suppressInfo: boolean?) -> (),
@@ -132,6 +133,7 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 	self.serviceSet = {}
 	self.listenerAttachedInstances = {}
 	self.handshakeComplete = false
+	self.daemonAcceptsChunks = false
 
 	-- Auto-connect helpers
 	self._autoConnectThread = nil
@@ -468,7 +470,10 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 		attachListeners(instance)
 	end
 
-	local function sendFullSnapshot(options: { includeProperties: boolean, scriptsAndDescendantsOnly: boolean }?)
+	local function sendFullSnapshot(
+		options: { includeProperties: boolean, scriptsAndDescendantsOnly: boolean }?,
+		chunked: boolean?
+	)
 		self:infoPrint("Sending full snapshot...")
 
 		local includeProperties = options and options.includeProperties == true
@@ -554,14 +559,12 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 			index += 1
 		end
 
-		local sent = sendMessage("fullSnapshot", { data = instances })
-		if not sent then
-			-- Full snapshot encoding failed; find and exclude the problematic instance(s)
-			self:infoPrint("Full snapshot encoding failed! Scanning for non-encodable instances...")
-			local filteredInstances = {}
-			for _, instanceData in ipairs(instances) do
+		-- Drops (and names) the instances JSONEncode rejects
+		local function filterEncodable(list)
+			local filtered = {}
+			for _, instanceData in ipairs(list) do
 				if pcall(HttpService.JSONEncode, HttpService, instanceData) then
-					table.insert(filteredInstances, instanceData)
+					table.insert(filtered, instanceData)
 				else
 					warn(
 						`[Azul]: Instance "{instanceData.name}" ({instanceData.className}) at {table.concat(
@@ -571,16 +574,45 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 					)
 				end
 			end
-			instances = filteredInstances
-			if #filteredInstances > 0 then
-				sendMessage("fullSnapshot", { data = filteredInstances })
-			else
-				warn("[Azul]: No instances could be encoded, sync cannot proceed for this session.")
-				return
-			end
+			return filtered
 		end
-		self:infoPrint("Snapshot sent:", #instances, "instances (", scriptCount, "scripts )")
 
+		if chunked then
+			-- A large place is hundreds of MB as one frame: over the daemon's
+			-- payload limit, and GBs of transient memory on both ends. The
+			-- daemon reassembles these slices into one snapshot.
+			local SNAPSHOT_CHUNK_SIZE = 5000
+			local sentCount = 0
+			for startIndex = 1, math.max(#instances, 1), SNAPSHOT_CHUNK_SIZE do
+				local stopIndex = math.min(startIndex + SNAPSHOT_CHUNK_SIZE - 1, #instances)
+				local chunk = table.move(instances, startIndex, stopIndex, 1, {})
+				local final = stopIndex >= #instances
+				if not sendMessage("snapshotChunk", { data = chunk, final = final }) then
+					self:infoPrint("Snapshot chunk encoding failed! Scanning for non-encodable instances...")
+					chunk = filterEncodable(chunk)
+					if not sendMessage("snapshotChunk", { data = chunk, final = final }) then
+						warn("[Azul]: Failed to send snapshot, sync cannot proceed for this session.")
+						return
+					end
+				end
+				sentCount += #chunk
+			end
+			self:infoPrint("Snapshot sent:", sentCount, "instances (", scriptCount, "scripts )")
+		else
+			local sent = sendMessage("fullSnapshot", { data = instances })
+			if not sent then
+				-- Full snapshot encoding failed; find and exclude the problematic instance(s)
+				self:infoPrint("Full snapshot encoding failed! Scanning for non-encodable instances...")
+				instances = filterEncodable(instances)
+				if #instances > 0 then
+					sendMessage("fullSnapshot", { data = instances })
+				else
+					warn("[Azul]: No instances could be encoded, sync cannot proceed for this session.")
+					return
+				end
+			end
+			self:infoPrint("Snapshot sent:", #instances, "instances (", scriptCount, "scripts )")
+		end
 		if self.syncEnabled then
 			if includeProperties or scriptsAndDescendantsOnly then
 				self:debugPrint(
@@ -669,7 +701,8 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 		elseif message.type == "requestSnapshot" then
 			implicitHandshake()
 			self:infoPrint("Snapshot requested by daemon")
-			sendFullSnapshot(message.options)
+			self.daemonAcceptsChunks = message.chunked == true
+			sendFullSnapshot(message.options, self.daemonAcceptsChunks)
 		elseif message.type == "buildSnapshot" then
 			implicitHandshake()
 			self:infoPrint("Applying build snapshot from daemon")
@@ -1072,7 +1105,7 @@ function SyncSession.new(plugin: Plugin, settingsStore: SettingsStore.SettingsSt
 		return self.handshakeComplete
 	end
 
-	function self:reloadSourcemap() sendFullSnapshot() end
+	function self:reloadSourcemap() sendFullSnapshot(nil, self.daemonAcceptsChunks) end
 
 	function self:startSync(suppressInfo: boolean?)
 		if self.syncEnabled then

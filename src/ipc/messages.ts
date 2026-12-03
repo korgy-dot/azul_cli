@@ -39,6 +39,7 @@ export interface SnapshotRequestOptions {
  */
 export type StudioPayloadMessage =
   | FullSnapshotMessage
+  | SnapshotChunkMessage
   | InstanceUpdatedMessage
   | ScriptChangedMessage
   | DeletedMessage
@@ -65,6 +66,16 @@ export type StudioMessage = StudioPayloadMessage | BatchMessage;
 export interface FullSnapshotMessage {
   type: "fullSnapshot";
   data: InstanceData[];
+}
+
+/**
+ * One slice of a snapshot the daemon asked for with `chunked: true`. The
+ * IPC server reassembles the slices and hands handlers a plain fullSnapshot.
+ */
+export interface SnapshotChunkMessage {
+  type: "snapshotChunk";
+  data: InstanceData[];
+  final: boolean;
 }
 
 export interface InstanceUpdatedMessage {
@@ -352,6 +363,8 @@ export interface PatchScriptMessage {
 export interface RequestSnapshotMessage {
   type: "requestSnapshot";
   options?: SnapshotRequestOptions;
+  /** The daemon accepts snapshotChunk replies (old plugins ignore this) */
+  chunked?: boolean;
 }
 
 export interface PongMessage {
