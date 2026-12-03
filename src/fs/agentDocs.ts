@@ -178,13 +178,14 @@ What to expect back:
   single ChangeHistory waypoint.
 - Scripts run in **edit mode**, not a playtest. There is no player, and
   runtime-only APIs behave accordingly.
-- **Do not \`require()\` game modules from an edit-mode \`exec\`.** A require
-  runs the module's top-level code *and its entire require chain* against the
-  edit DataModel, in the plugin's context: anything that connects events,
-  creates instances, starts loops or touches DataStores on require now does
-  so in the place being edited. Only require a module you have read and know
-  is pure (no top-level side effects, and the same for everything it
-  requires). To exercise game code, use a playtest instead.
+- **Check the require chain before you \`require()\` a game module in edit
+  mode.** Requiring game modules from \`exec\` or a test is fine and normal,
+  but a require runs the module's top-level code *and its entire require
+  chain* against the edit DataModel, in the plugin's context. If anything in
+  that chain connects events, creates instances, starts loops or touches
+  DataStores at require time, it now does so in the place being edited. Read
+  the module (and what it requires) first; if the chain has top-level side
+  effects, run it in a playtest instead.
 - **\`require()\` results are cached per ModuleScript instance.** If a module
   was already required before you changed it, requiring it again from
   \`exec\` returns the stale cached result even though the file on disk is
@@ -202,8 +203,8 @@ Create them like any other script (\`azul new ServerStorage.AzulTests.MySpec\`,
 then edit the file on disk).
 
 - \`azul test\` runs them in **edit mode** — no running game and no player,
-  and the edit-mode \`require()\` warning above applies to everything a test
-  requires. Only for pure logic.
+  so it suits logic that needs neither. Tests may require game modules; the
+  edit-mode \`require()\` check above applies to what they pull in.
 - \`azul test --wait\` blocks until a **playtest session** connects, then runs
   the tests inside it — game scripts are live, and in Play mode the user's
   player is present. You cannot start a playtest programmatically (Studio has
