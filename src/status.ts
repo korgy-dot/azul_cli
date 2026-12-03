@@ -228,18 +228,14 @@ export class StatusCommand {
           );
         }
         if (remote.studio.drafts.length > 0) {
-          // Error-level on purpose: drafts mean "in sync" and "the game runs
-          // this code" are different statements, and they are also the fuel
-          // for restart conflicts.
-          log.error(
-            `    ⚠ ${remote.studio.drafts.length} script(s) have UNCOMMITTED DRAFTS — exec scripts and the running game read the committed .Source and are running STALE code for these:`,
+          // Informational: local playtests run drafts. Only .Source reads,
+          // Team Test and publishing see the committed version.
+          log.info(
+            `    drafts: ${remote.studio.drafts.length} script(s) have uncommitted drafts (local playtests run them; only .Source reads, Team Test and publish use the committed version):`,
           );
           for (const draft of remote.studio.drafts) {
-            log.error(`      - ${draft}`);
+            log.info(`      - ${draft}`);
           }
-          log.info(
-            "      Commit them with 'azul commit' (Team Create) or the Drafts widget; 'azul diff <file>' exits 3 when only the draft is stale.",
-          );
         } else {
           log.info("    drafts: none");
         }

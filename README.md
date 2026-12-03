@@ -210,9 +210,10 @@ as a failed file, instead of disappearing silently.
 `azul diff` also understands **script drafts**: when a script is open in Studio
 with uncommitted changes (always the case in Team Create drafts mode), the
 editor text and the committed `.Source` differ — sync targets the editor text,
-but `exec` scripts reading `.Source` (and the running game) see the committed
-version. `diff` and `status` tell you when that's what you're looking at, so a
-draft is no longer mistakable for a sync failure.
+and local playtests run it, but `exec` scripts reading `.Source`, Team Test and
+the published game see the committed version. `diff` and `status` tell you when
+that's what you're looking at, so a draft is no longer mistakable for a sync
+failure.
 
 ## Creating instances from the CLI
 

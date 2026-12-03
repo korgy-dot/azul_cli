@@ -125,7 +125,7 @@ ${c.bold}Sync Options:${c.reset}
 
 ${c.bold}Diff Options:${c.reset}
   ${c.dim}azul diff <file> — path under the sync dir, a bare script name, or a path fragment like "Deliveries/Variant2"${c.reset}
-  ${c.dim}exit codes: 0 in sync, 1 differs, 2 error/ambiguous, 3 editor synced but committed .Source stale (draft)${c.reset}
+  ${c.dim}exit codes: 0 in sync, 1 differs, 2 error/ambiguous, 3 in sync but the script has an uncommitted draft${c.reset}
   --json                    Print disk/editor/committed sources as JSON
 
 ${c.bold}Commit Options:${c.reset}

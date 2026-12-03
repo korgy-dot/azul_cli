@@ -25,7 +25,7 @@ const BLOCK_START = "<!-- azul:generated:start -->";
 const BLOCK_END = "<!-- azul:generated:end -->";
 
 /** Bumped when the generated block changes, so stale docs are refreshed */
-const DOC_VERSION = 8;
+const DOC_VERSION = 9;
 
 export interface AgentDocsResult {
   azulMdChanged: boolean;
@@ -113,16 +113,18 @@ on what you're touching:
   fragment like \`azul diff Deliveries/StatsSystem\` disambiguates). It
   compares disk against both the Studio editor text and the committed
   \`.Source\`. Exit codes: \`0\` fully in sync, \`1\` disk differs from the
-  editor (real sync problem), \`3\` disk matches the editor but the committed
-  \`.Source\` is a stale draft (fix with \`azul commit\`, not a push), \`2\`
-  the target could not be resolved or compared (not a diff verdict).
-- **Uncommitted drafts blocking exec/the running game?** \`azul commit\`
-  commits Studio drafts from the CLI (Team Create only) — but **do not run it
-  unprompted**. Drafts are the human's review checkpoint: committing makes
-  their in-progress edits live for the running game and other collaborators.
-  Report the stale drafts (\`azul status\` lists them, \`azul diff\` exits 3)
-  and ask before committing; only run \`azul commit\` when the user explicitly
-  asks for it.
+  editor (real sync problem), \`3\` disk matches the editor but the script
+  has an uncommitted draft (sync is fine and local playtests already run the
+  draft — nothing to fix), \`2\` the target could not be resolved or compared
+  (not a diff verdict).
+- **Script has an uncommitted draft?** Usually nothing to do. **Local
+  playtests (Play, Run, Local Server) run your drafts**, so a draft is never
+  the reason your code "isn't running" there — look for the real bug. Drafts
+  are only missing from Team Test and the published game, and from code that
+  reads \`.Source\` directly. \`azul commit\` commits drafts from the CLI
+  (Team Create only) — **do not run it unprompted**: committing pushes the
+  human's in-progress edits to collaborators. Only run it when the user
+  explicitly asks.
 - **Confirmed divergent (\`azul diff\` exits 1)?** Use
   \`azul push -s <file> -d <StudioPath>\` to force that one file's on-disk
   content into Studio. Reach for \`build\`/\`push\` only as this kind of
@@ -176,13 +178,20 @@ What to expect back:
   single ChangeHistory waypoint.
 - Scripts run in **edit mode**, not a playtest. There is no player, and
   runtime-only APIs behave accordingly.
-- **\`require()\` results are cached for the life of the Studio session**, same
-  as normal Luau. If a script's module was already required before you pushed
-  a change to it, an \`exec\` that calls \`require()\` again can hand back the
-  stale cached result even though the file on disk (and the instance's
-  \`.Source\`) is current. This is not a sync failure — it means the change
-  hasn't actually run yet. Nothing short of ending the Studio session clears
-  that cache; reconnecting Azul or resyncing files does not touch it.
+- **Do not \`require()\` game modules from an edit-mode \`exec\`.** A require
+  runs the module's top-level code *and its entire require chain* against the
+  edit DataModel, in the plugin's context: anything that connects events,
+  creates instances, starts loops or touches DataStores on require now does
+  so in the place being edited. Only require a module you have read and know
+  is pure (no top-level side effects, and the same for everything it
+  requires). To exercise game code, use a playtest instead.
+- **\`require()\` results are cached per ModuleScript instance.** If a module
+  was already required before you changed it, requiring it again from
+  \`exec\` returns the stale cached result even though the file on disk is
+  current. This is not a sync failure. Reconnecting Azul or resyncing does
+  not clear it; \`require(module:Clone())\` runs the current source fresh
+  (the clone's own dependencies stay cached), and restarting the Studio
+  session clears everything.
 
 ## Automated testing & playtests
 
@@ -192,8 +201,9 @@ table of named test functions; a test fails by throwing (\`assert\`/\`error\`).
 Create them like any other script (\`azul new ServerStorage.AzulTests.MySpec\`,
 then edit the file on disk).
 
-- \`azul test\` runs them in **edit mode** — fine for pure logic, but no
-  running game and no player.
+- \`azul test\` runs them in **edit mode** — no running game and no player,
+  and the edit-mode \`require()\` warning above applies to everything a test
+  requires. Only for pure logic.
 - \`azul test --wait\` blocks until a **playtest session** connects, then runs
   the tests inside it — game scripts are live, and in Play mode the user's
   player is present. You cannot start a playtest programmatically (Studio has
@@ -238,8 +248,8 @@ to describe the screen.
 | \`azul\` | Start the sync daemon (run this first; everything else needs it) |
 | \`azul status\` | Sync health: daemon/Studio state, per-direction last-sync times, in-flight and failed patches, uncommitted drafts. \`--json\` for machine-readable output |
 | \`azul sync --wait\` | Barrier: flush both sync directions and return once disk and Studio agree (exit \`0\`) — use before an \`exec\` that reads/writes script source, or before asserting a change landed |
-| \`azul diff <file>\` | Compare a file on disk with the script's live source in Studio (editor and committed). Exit \`0\` in sync, \`1\` differs, \`2\` unresolved/error, \`3\` editor synced but committed \`.Source\` stale (draft) |
-| \`azul commit [name...]\` | Commit uncommitted Studio script drafts (Team Create; all drafts when no names given). **Only on explicit user request** — drafts are reviewed by a human before going live |
+| \`azul diff <file>\` | Compare a file on disk with the script's live source in Studio (editor and committed). Exit \`0\` in sync, \`1\` differs, \`2\` unresolved/error, \`3\` in sync but the script has an uncommitted draft (informational) |
+| \`azul commit [name...]\` | Commit uncommitted Studio script drafts (Team Create; all drafts when no names given). **Only on explicit user request** — not needed for local playtests, which already run drafts |
 | \`azul new <StudioPath> [ClassName]\` | Create an instance in Studio and wait for its file to appear on disk (default class: ModuleScript) |
 | \`azul exec\` | Run Luau in Studio (\`azul exec -\` reads the script from stdin — use this instead of \`-e\` when shell quoting bites; \`--flush\` runs the sync barrier first; \`--play\` targets a running playtest) |
 | \`azul test [--wait]\` | Run the project's test ModuleScripts (default root: \`ServerStorage.AzulTests\`). With \`--wait\`, blocks until a playtest connects and runs inside it. Exit \`0\` all passed, \`1\` failures, \`2\` error/no tests |
@@ -257,22 +267,22 @@ to describe the screen.
 - **The daemon must be running** and the Studio plugin connected. If \`exec\`
   exits \`2\` saying Studio is not connected, that is the cause. Run
   \`azul status\` to check both at once instead of guessing.
-- **Script drafts make \`.Source\` reads stale.** When a script is open in the
-  Studio editor with uncommitted changes (always the case in Team Create
-  drafts mode, and possible any time an editor tab is dirty), the editor text
-  and the committed \`.Source\` differ. Azul syncs the **editor** text, but an
-  \`exec\` script reading \`.Source\` — and the running game — sees the
-  **committed** version. So "\`exec\` shows old code" does not mean sync
-  failed. \`azul status\` lists scripts with uncommitted drafts, and
-  \`azul diff <file>\` exits \`3\` when the only difference is a stale draft.
-  When you hit this state, surface it and stop — do not \`azul commit\` on
-  your own initiative (see "Which path do I use?" above); the human decides
-  when drafts go live.
+- **Drafts are NOT why your code isn't running.** When a script has
+  uncommitted changes (always the case in Team Create drafts mode, and
+  possible any time an editor tab is dirty), the editor text and the
+  committed \`.Source\` differ. Azul syncs the **editor** text, and **local
+  playtests run it** — Play, Run and Local Server all use your drafts. Never
+  explain a playtest bug with "the draft isn't committed". The committed
+  version is only what (a) an \`exec\` script reading the \`.Source\`
+  property sees, (b) Team Test runs, and (c) gets published. \`azul status\`
+  lists drafts and \`azul diff <file>\` exits \`3\` for them; both are
+  informational. Do not \`azul commit\` on your own initiative (see "Which
+  path do I use?" above).
 - **Sync failures are loud now — trust the tooling, not vibes.** Every
   disk→Studio patch must be acknowledged by Studio; a patch that fails or
   goes unacknowledged shows up in \`azul status\` as a FAILED file and in the
   daemon log as \`NOT SYNCED\`/\`NOT CONFIRMED\`. If \`status\` shows no failed
-  patches and no drafts, the file content in Studio matches disk.
+  patches, the file content in the Studio editor matches disk.
 - **Live sync is asynchronous; \`azul sync --wait\` is the barrier.** Disk
   edits ride debounce timers and Studio-side changes trickle back in batches,
   so an \`exec\` fired right after an edit can race in-flight syncs (in both
