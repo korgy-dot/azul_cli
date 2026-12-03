@@ -212,6 +212,24 @@ export function pickStudioWindows(
     .sort((a, b) => Number(ours(b)) - Number(ours(a)));
 }
 
+/**
+ * Give Wayland toplevels the owning pids X11 knows. Only where a title names
+ * exactly one window on each side: nothing else ties the two lists together.
+ */
+export function attachX11Pids(
+  toplevels: Toplevel[],
+  x11Windows: Toplevel[],
+): Toplevel[] {
+  const only = (list: Toplevel[], title: string) => {
+    const same = list.filter((window) => window.title === title);
+    return same.length === 1 ? same[0] : undefined;
+  };
+  return toplevels.map((window) => {
+    const twin = only(toplevels, window.title) && only(x11Windows, window.title);
+    return twin ? { ...window, pids: twin.pids } : window;
+  });
+}
+
 /** Ask the OS and the daemon which Studio this project is connected to. */
 async function daemonStudioHint(port: number): Promise<StudioHint> {
   const hint: StudioHint = { pids: [] };
@@ -259,18 +277,34 @@ export async function captureStudioWindowLinux(
       identifier: String(window.id),
     }));
   };
+  // Capture through X11 instead of grim
+  let viaX11 = false;
   try {
-    let toplevels = await listToplevels().catch(async (noWayland) =>
-      listX11().catch((noX11) => {
+    let toplevels = await listToplevels().catch(async (noWayland) => {
+      viaX11 = true;
+      return listX11().catch((noX11) => {
         throw new Error(`${noWayland.message}; ${noX11.message}`);
-      }),
-    );
+      });
+    });
     const procs = listStudioProcs();
     let windows = pickStudioWindows(toplevels, procs, windowFilter);
     if (windows.length > 1) {
-      // Several Studios: only X11 knows which process owns which window, so
-      // choose (and capture) there when it is reachable.
-      if (!x11) toplevels = await listX11().catch(() => toplevels);
+      // Several Studios: only X11 knows which process owns which window.
+      // A Studio need not be there though (Rosemary, and Proton with
+      // PROTON_ENABLE_WAYLAND, are Wayland-native), so switch to X11 only
+      // when it sees every Studio; otherwise borrow the pids it does know.
+      if (!viaX11) {
+        const x11Windows = await listX11().catch(() => []);
+        if (
+          pickStudioWindows(x11Windows, procs, windowFilter).length ===
+          windows.length
+        ) {
+          viaX11 = true;
+          toplevels = x11Windows;
+        } else {
+          toplevels = attachX11Pids(toplevels, x11Windows);
+        }
+      }
       windows = pickStudioWindows(
         toplevels,
         procs,
@@ -286,7 +320,7 @@ export async function captureStudioWindowLinux(
           : "No Roblox Studio window found (is Studio running? --window <title substring> picks one by hand)",
       };
     }
-    if (x11) {
+    if (viaX11 && x11) {
       await x11.capture(Number(windows[0].identifier), outputPath);
     } else {
       await run("grim", ["-T", windows[0].identifier, outputPath], {

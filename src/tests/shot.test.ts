@@ -2,6 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 
 import {
+  attachX11Pids,
   pickStudioWindows,
   type StudioProc,
   type Toplevel,
@@ -78,4 +79,25 @@ test("pickStudioWindows --window matches any title or app id, case-insensitively
   const editor = win("1", "notes - Kate", "org.kde.kate");
   assert.deepEqual(ids(pickStudioWindows([editor, first], procs, "KATE")), ["1"]);
   assert.deepEqual(pickStudioWindows([editor, first], procs, "nope"), []);
+});
+
+test("a Wayland-native Studio survives next to one on XWayland", () => {
+  // Wayland lists both; X11 only sees the one running on XWayland
+  const native = win("w1", "Native - Roblox Studio");
+  const xwayland = win("w2", "Legacy - Roblox Studio");
+  const fromX11 = [{ ...win("77", "Legacy - Roblox Studio"), pids: [40] }];
+  const merged = attachX11Pids([native, xwayland], fromX11);
+  assert.deepEqual(merged, [native, { ...xwayland, pids: [40] }]);
+
+  const pick = (hint: { pids: number[]; place?: string }) =>
+    ids(pickStudioWindows(merged, [], undefined, hint));
+  assert.deepEqual(pick({ pids: [40] }), ["w2", "w1"]);
+  assert.deepEqual(pick({ pids: [50], place: "Native" }), ["w1", "w2"]);
+
+  // Same title twice: no telling which is which, so no pids are borrowed
+  const twins = [win("a", "Roblox Studio"), win("b", "Roblox Studio")];
+  assert.deepEqual(
+    attachX11Pids(twins, [{ ...win("9", "Roblox Studio"), pids: [1] }]),
+    twins,
+  );
 });
