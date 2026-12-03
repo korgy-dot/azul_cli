@@ -169,7 +169,7 @@ test("exec target=play routes to the play session, not the edit session", async 
           data: {
             id: message.id,
             success: true,
-            results: ["from-play"],
+            results: ["from-play", message.runAs],
             logs: [{ level: "print", message: "hello from playtest" }],
             duration: 0.01,
           },
@@ -182,11 +182,12 @@ test("exec target=play routes to the play session, not the edit session", async 
     const response = await request(env.port, "POST", "/exec", {
       source: "return 'x'",
       target: "play",
+      runAs: "plugin",
       timeoutMs: 5000,
     });
     assert.strictEqual(response.status, 200);
     assert.strictEqual(response.body.success, true);
-    assert.deepStrictEqual(response.body.results, ["from-play"]);
+    assert.deepStrictEqual(response.body.results, ["from-play", "plugin"]);
     assert.ok(!editSaw.includes("runScript"), "edit session never saw the runScript");
   } finally {
     edit?.close();

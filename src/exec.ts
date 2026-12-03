@@ -73,6 +73,8 @@ export interface ExecOptions {
   play?: boolean;
   /** Which playtest VM to run in: "server" (default preference) or "client" */
   context?: string;
+  /** With play: run in the plugin's context instead of the game's script context */
+  pluginContext?: boolean;
 }
 
 /** Exit codes: 0 = script succeeded, 1 = script errored, 2 = transport failure (no Studio, timeout, bad input) */
@@ -143,6 +145,10 @@ export class ExecCommand {
       flush: this.options.flush === true,
       target: this.options.play === true ? "play" : undefined,
       context: this.options.play === true ? this.options.context : undefined,
+      runAs:
+        this.options.play === true && this.options.pluginContext
+          ? "plugin"
+          : undefined,
     };
 
     if (this.options.play && this.options.standalone) {

@@ -333,8 +333,10 @@ export interface RunScriptMessage {
   type: "runScript";
   /** Correlation id echoed back in runScriptResult */
   id: string;
-  /** Luau source to run in Studio (edit mode, plugin security context) */
+  /** Luau source to run in Studio */
   source: string;
+  /** Playtest only: "plugin" keeps the chunk in the plugin's context; default is the game's script context */
+  runAs?: string;
   /** Chunk name used in error messages/tracebacks */
   chunkName?: string;
   /** JSON value passed to the script as its vararg: `local args = ...` */

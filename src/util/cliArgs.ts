@@ -53,6 +53,7 @@ export interface ParsedCliArgs {
 
   //   Playtest VM selector (exec/test/logs): "server" or "client"
   context?: string;
+  pluginContext: boolean;
 
   //   New options (third positional: class name)
   classNameArg?: string;
@@ -123,6 +124,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
 
       // Playtest VM selector
       context: { type: "string" },
+      "plugin-context": { type: "boolean" },
 
       // Plugin options
       "plugin-dir": { type: "string" },
@@ -180,6 +182,7 @@ export function parseCliArgs(argv: string[]): ParsedCliArgs {
     angle: getStringOption(values, "angle"),
     window: getStringOption(values, "window"),
     context: getStringOption(values, "context"),
+    pluginContext: getBooleanOption(values, "plugin-context"),
     classNameArg: positionals[2],
     commitTargets: positionals.slice(1),
     subcommand: positionals[1],

@@ -16,6 +16,8 @@ export interface TestCommandOptions {
   edit?: boolean;
   /** Which playtest VM runs the tests: "server" (default preference) or "client" */
   context?: string;
+  /** In a playtest: run as the plugin instead of in the game's script context */
+  pluginContext?: boolean;
 }
 
 interface TestOutcome {
@@ -173,6 +175,7 @@ export class TestCommand {
         timeoutMs: Math.max(5_000, timeoutSeconds * 1000),
         target: usePlay ? "play" : undefined,
         context: usePlay ? this.options.context : undefined,
+        runAs: usePlay && this.options.pluginContext ? "plugin" : undefined,
         waypoint: "azul test",
       },
       timeoutSeconds * 1000 + 10_000,

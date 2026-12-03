@@ -35,6 +35,17 @@ local LOG_FLUSH_INTERVAL = 0.25
 local MAX_PENDING_LOGS = 500
 local MAX_LOG_LINE_BYTES = 16 * 1024
 
+-- Runs in the game's own script context: require() here returns the same
+-- module instances the game's scripts hold, and _G/shared are the game's.
+local GAME_RUNNER_SOURCE = [[
+local ScriptRunner = require(script.ScriptRunner)
+local invoke = Instance.new("BindableFunction")
+invoke.Name = "Invoke"
+invoke.OnInvoke = function(chunk, chunkName, args) return ScriptRunner.run(chunk, chunkName, args) end
+invoke.Parent = script
+]]
+local GAME_RUNNER_START_SECONDS = 5
+
 local function messageTypeToLevel(messageType: Enum.MessageType): string
 	if messageType == Enum.MessageType.MessageWarning then
 		return "warn"
@@ -106,6 +117,65 @@ function PlaySession.start(pluginInstance: Plugin?)
 		scheduleLogFlush()
 	end)
 
+	-- Game-context runner, injected on first use. Lives only in the playtest
+	-- DataModel (discarded on Stop) and PlaySession never syncs, so it cannot
+	-- reach the edit place or disk.
+	local gameRunner: Script? = nil
+	local gameInvoke: BindableFunction? = nil
+	local gameRunnerFailed = false
+
+	local function getGameRunner(): (Script?, BindableFunction?)
+		if gameRunner and gameInvoke and gameInvoke.Parent then return gameRunner, gameInvoke end
+		if gameRunnerFailed then return nil, nil end
+		local runner: Script? = nil
+		pcall(function()
+			local created = Instance.new("Script")
+			created.Name = "AzulExecRunner"
+			created.RunContext = if context == "client" then Enum.RunContext.Client else Enum.RunContext.Server
+			created.Source = GAME_RUNNER_SOURCE
+			script.Parent.ScriptRunner:Clone().Parent = created
+			created.Parent = if context == "client"
+				then game:GetService("ReplicatedFirst")
+				else game:GetService("ServerScriptService")
+			runner = created
+		end)
+		local invoke = if runner then runner:WaitForChild("Invoke", GAME_RUNNER_START_SECONDS) else nil
+		if runner and invoke and invoke:IsA("BindableFunction") then
+			gameRunner, gameInvoke = runner, invoke
+			return runner, invoke
+		end
+		gameRunnerFailed = true
+		if runner then runner:Destroy() end
+		return nil, nil
+	end
+
+	-- `runAs == "plugin"` keeps the chunk in the plugin's context (plugin-only
+	-- APIs, but a separate require cache and _G from the game).
+	local function runScript(source: string, chunkName: string, args: any, runAs: any): ScriptRunner.ExecResult
+		if runAs == "plugin" then return ScriptRunner.run(source, chunkName, args) end
+
+		local runner, invoke = getGameRunner()
+		if not runner or not invoke then
+			local result = ScriptRunner.run(source, chunkName, args)
+			table.insert(result.logs, {
+				level = "warn",
+				message = "[Azul]: game-context runner did not start; this ran in the PLUGIN context "
+					.. "(require() returns separate module copies, _G is not the game's)",
+			})
+			return result
+		end
+
+		local chunk = Instance.new("ModuleScript")
+		chunk.Name = chunkName
+		-- Same line as the wrapper so error line numbers match the source
+		chunk.Source = `return function(...) {source}\nend`
+		chunk.Parent = runner
+		local ok, result = pcall(function() return invoke:Invoke(chunk, chunkName, args) end)
+		chunk:Destroy()
+		if ok and type(result) == "table" then return result end
+		return { success = false, error = `Game-context runner failed: {tostring(result)}`, logs = {}, duration = 0 }
+	end
+
 	-- Try one URL: connect, handshake, and wait for the daemon's ack. The raw
 	-- connect() succeeds even when nothing is listening, so only the ack counts.
 	local function tryConnect(url: string): boolean
@@ -135,7 +205,7 @@ function PlaySession.start(pluginInstance: Plugin?)
 
 				-- Off the WS handler thread: the chunk may yield (task.wait, network)
 				task.spawn(function()
-					local result = ScriptRunner.run(message.source, chunkName, message.args)
+					local result = runScript(message.source, chunkName, message.args, message.runAs)
 					result.id = execId
 					send({ type = "runScriptResult", data = result })
 				end)

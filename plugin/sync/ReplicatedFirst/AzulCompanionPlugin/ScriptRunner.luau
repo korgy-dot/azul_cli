@@ -2,7 +2,7 @@
 --[[
 	ScriptRunner - Runs Luau source sent by the daemon (`azul exec`) inside Studio.
 
-	Executes the chunk in the plugin's security context, captures output emitted
+	Executes the chunk in the caller's context, captures output emitted
 	while it runs, and returns a JSON-safe result. Return values are encoded
 	structurally rather than stringified: Roblox datatypes keep their fields
 	under a `__type` tag, so a caller can read `result.results[1].x` instead of
@@ -10,6 +10,11 @@
 
 	Encoding is bounded. A script that returns the whole DataModel must fail
 	loudly instead of trying to serialize it.
+
+	Normally required by the plugin (plugin security context). In a playtest,
+	PlaySession also clones this module under a game Script so chunks run in
+	the game's own Luau state; that copy cannot set .Source, so it is handed a
+	ready-made ModuleScript instead of source text.
 ]]
 
 local LogService = game:GetService("LogService")
@@ -144,7 +149,15 @@ end
 	ModuleScript that returns the chunk as a function. The module is parented
 	inside the plugin (not the place DataModel) so it never reaches sync.
 ]=]
-local function compileChunk(source: string, chunkName: string): (((...any) -> ...any)?, string?)
+local function compileChunk(source: string | ModuleScript, chunkName: string): (((...any) -> ...any)?, string?)
+	if typeof(source) == "Instance" then
+		local ok, moduleResult = pcall(require, source)
+		if ok and type(moduleResult) == "function" then return moduleResult, nil end
+		-- A syntax error surfaces as a generic require failure; the real
+		-- message is in the captured logs.
+		return nil, tostring(moduleResult)
+	end
+
 	local loadstringOk, fnOrErr, compileErr = pcall(function() return loadstring(source, chunkName) end)
 	if loadstringOk and type(fnOrErr) == "function" then return fnOrErr, nil end
 
@@ -186,7 +199,7 @@ end
 	Output capture is process-wide for the duration of the run: MessageOut
 	carries anything Studio logs, including other plugins.
 ]=]
-function ScriptRunner.run(source: string, chunkName: string?, args: any?): ExecResult
+function ScriptRunner.run(source: string | ModuleScript, chunkName: string?, args: any?): ExecResult
 	local logs: { LogEntry } = {}
 	local logsTruncated = false
 
@@ -212,7 +225,16 @@ function ScriptRunner.run(source: string, chunkName: string?, args: any?): ExecR
 
 	local fn, compileError = compileChunk(source, chunkName or "azul-exec")
 	if not fn then
+		-- A ModuleScript's syntax error only reaches the log (deferred, see below)
+		task.wait()
+		task.wait()
 		logConnection:Disconnect()
+		for _, entry in ipairs(logs) do
+			if entry.level == "error" and string.find(entry.message, chunkName or "azul-exec", 1, true) then
+				compileError = entry.message
+				break
+			end
+		end
 		return {
 			success = false,
 			error = `Compile error: {tostring(compileError)}`,
