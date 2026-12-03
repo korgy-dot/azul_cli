@@ -706,6 +706,7 @@ export class SyncDaemon {
         flush?: unknown;
         target?: unknown;
         context?: unknown;
+        runAs?: unknown;
       };
       try {
         payload = JSON.parse(body);
@@ -760,6 +761,7 @@ export class SyncDaemon {
           args: payload.args,
           waypoint:
             typeof payload.waypoint === "string" ? payload.waypoint : undefined,
+          runAs: payload.runAs === "plugin" ? "plugin" : undefined,
         },
         timeoutMs,
         targetPlay,
@@ -791,6 +793,7 @@ export class SyncDaemon {
       chunkName?: string;
       args?: unknown;
       waypoint?: string;
+      runAs?: string;
     },
     timeoutMs: number,
     targetPlay = false,
@@ -816,6 +819,7 @@ export class SyncDaemon {
         chunkName: request.chunkName,
         args: request.args,
         waypoint: request.waypoint,
+        runAs: request.runAs,
       };
       const sent = targetPlay
         ? this.ipc.sendToPlay(message, playContext)

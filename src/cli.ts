@@ -112,6 +112,7 @@ ${c.bold}Exec Options:${c.reset}
   --flush                   Run 'sync --wait' first so the script sees current sources
   --play                    Run inside the connected playtest session (live game + player)
   --context <vm>            With --play: which playtest VM runs it — server (default) or client
+  --plugin-context          With --play: run as the plugin (plugin-only APIs) instead of in the game's script context
   --port <number>           Daemon port to talk to (default: the running daemon)
   --standalone              Don't require a daemon; listen and wait for Studio
 
@@ -491,6 +492,7 @@ if (parsedArgs.command === "exec") {
     flush: parsedArgs.flush,
     play: parsedArgs.play,
     context: parsedArgs.context,
+    pluginContext: parsedArgs.pluginContext,
   }).run();
 
   process.exit(exitCode);
