@@ -4,15 +4,18 @@ import path from "node:path";
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
 import { daemonRequest } from "./util/daemonHttp.js";
+import { connectX11 } from "./shotX11.js";
 
 const run = promisify(execFile);
 
-/** A window as the compositor announces it (ext-foreign-toplevel-list). */
+/** A window, from the compositor (ext-foreign-toplevel-list) or from X11. */
 export interface Toplevel {
-  /** What `grim -T` captures by */
+  /** What `grim -T` captures by, or the X11 window id */
   identifier: string;
   title: string;
   appId: string;
+  /** Processes with a window inside this one; only X11 knows */
+  pids?: number[];
 }
 
 /** A Studio-related process from /proc. */
@@ -176,20 +179,24 @@ export function pickStudioWindows(
     /^(.*) - Wine Desktop$/.exec(window.title)?.[1];
   const needle = filter?.trim().toLowerCase();
 
-  // shortcut: Wine does not expose which virtual desktop a process lives in,
-  // so a Studio is paired with the last desktop started before it. Wrong if
-  // another Studio desktop opened before this Studio respawned itself; walk
-  // the X window tree (_NET_WM_PID of the desktop's children) if that bites.
+  // shortcut: without X11's window pids, nothing says which virtual desktop
+  // a Wine process lives in, so a Studio is paired with the last desktop
+  // started before it. Wrong if another Studio desktop opened before this
+  // Studio respawned itself; only reached when X11 is unreachable.
   const ourDesktops = hint.pids.map((pid) => {
-    const studio = procs.find((proc) => proc.pid === pid);
+    const studio = procs.find(
+      (proc) => proc.pid === pid && /\.exe/i.test(proc.cmdline),
+    );
     const host = desktops
       .filter((proc) => studio && proc.start <= studio.start)
       .sort((a, b) => b.start - a.start)[0];
     return host && desktopOf(host);
   });
   const ours = (window: Toplevel) =>
-    ourDesktops.includes(wineDesktop(window) ?? "") ||
-    (!!hint.place && window.title.startsWith(`${hint.place} - `));
+    window.pids
+      ? window.pids.some((pid) => hint.pids.includes(pid))
+      : ourDesktops.includes(wineDesktop(window) ?? "") ||
+        (!!hint.place && window.title.startsWith(`${hint.place} - `));
 
   return toplevels
     .filter((window) => {
@@ -231,21 +238,39 @@ async function daemonStudioHint(port: number): Promise<StudioHint> {
 }
 
 /**
- * Linux backend: `grim -T` (grim 1.5+) renders the window's own surfaces, so
- * like PrintWindow on Windows it works while Studio is behind other windows
- * or on another workspace. Works on any Wayland compositor grim's toplevel
- * capture does; Studio may run on Wine/Proton (Vinegar) or Rosemary (Quadra).
+ * Linux backend. Studio may run on Wine/Proton (Vinegar) or Rosemary (Quadra).
+ *   - `grim -T` (grim 1.5+) where the compositor supports toplevel capture
+ *     (Hyprland, Sway 1.11+): renders the window's own surfaces, so like
+ *     PrintWindow on Windows it works while Studio is behind other windows
+ *     or on another workspace.
+ *   - Otherwise (KDE, GNOME, X11 sessions) the window is read through X11,
+ *     which Studio's window lives on even under Wayland (XWayland).
  */
 export async function captureStudioWindowLinux(
   outputPath: string,
   windowFilter: string | undefined,
   daemonPort: number,
 ): Promise<{ ok: true; size: string } | { ok: false; error: string }> {
+  let x11: Awaited<ReturnType<typeof connectX11>> | undefined;
+  const listX11 = async (): Promise<Toplevel[]> => {
+    x11 = await connectX11();
+    return (await x11.windows()).map((window) => ({
+      ...window,
+      identifier: String(window.id),
+    }));
+  };
   try {
-    const toplevels = await listToplevels();
+    let toplevels = await listToplevels().catch(async (noWayland) =>
+      listX11().catch((noX11) => {
+        throw new Error(`${noWayland.message}; ${noX11.message}`);
+      }),
+    );
     const procs = listStudioProcs();
     let windows = pickStudioWindows(toplevels, procs, windowFilter);
     if (windows.length > 1) {
+      // Several Studios: only X11 knows which process owns which window, so
+      // choose (and capture) there when it is reachable.
+      if (!x11) toplevels = await listX11().catch(() => toplevels);
       windows = pickStudioWindows(
         toplevels,
         procs,
@@ -261,9 +286,13 @@ export async function captureStudioWindowLinux(
           : "No Roblox Studio window found (is Studio running? --window <title substring> picks one by hand)",
       };
     }
-    await run("grim", ["-T", windows[0].identifier, outputPath], {
-      timeout: 15_000,
-    });
+    if (x11) {
+      await x11.capture(Number(windows[0].identifier), outputPath);
+    } else {
+      await run("grim", ["-T", windows[0].identifier, outputPath], {
+        timeout: 15_000,
+      });
+    }
     const head = fs.readFileSync(outputPath).subarray(16, 24);
     return {
       ok: true,
@@ -279,5 +308,7 @@ export async function captureStudioWindowLinux(
           ? "grim is not installed; azul shot on Linux captures through it (needs grim 1.5+)."
           : `Capture failed: ${failure.stderr?.trim().split("\n")[0] || failure.message}`,
     };
+  } finally {
+    x11?.close();
   }
 }

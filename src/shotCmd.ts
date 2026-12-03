@@ -52,7 +52,7 @@ export class ShotCommand {
   public async run(): Promise<number> {
     if (process.platform !== "win32" && process.platform !== "linux") {
       log.error(
-        "azul shot supports Windows (Win32 API) and Linux (Wayland + grim) only.",
+        "azul shot supports Windows and Linux only.",
       );
       return 2;
     }

@@ -53,6 +53,19 @@ test("pickStudioWindows puts the daemon's Studio first", () => {
     ids(pickStudioWindows([second, first], procs, undefined, { pids: [11] })),
     ["a", "b"],
   );
+  // X11 reports owning processes: exact, whatever the titles say
+  const rosemary = (id: string, pid: number): Toplevel => ({
+    ...win(id, "Roblox Studio", "rosemary com.Roblox.RobloxStudio"),
+    pids: [pid],
+  });
+  assert.deepEqual(
+    ids(
+      pickStudioWindows([rosemary("x", 30), rosemary("y", 31)], [], undefined, {
+        pids: [31],
+      }),
+    ),
+    ["y", "x"],
+  );
   const one = win("1", "One - Roblox Studio");
   const two = win("2", "Two - Roblox Studio");
   assert.deepEqual(
